@@ -75,24 +75,31 @@ func (h *Handler) preferences(w http.ResponseWriter, r *http.Request) {
 	p := preferences{Theme: "tokyo-night", FontSize: 14, Favorites: []string{}}
 	if r.Method == "GET" {
 		e := h.control.Get("preferences", i.User.ID, &p)
-		if e != nil && e != sql.ErrNoRows {
+		if e != nil && !errors.Is(e, sql.ErrNoRows) {
 			unavailable(w, e)
 			return
 		}
 		writeJSON(w, 200, p)
 		return
 	}
-	if !decode(w, r, &p) {
-		return
-	}
-	if len(p.Theme) > 64 || p.FontSize < 8 || p.FontSize > 32 || len(p.Favorites) > 200 {
-		invalid(w, errors.New("invalid preferences"))
-		return
-	}
 	if !h.beginChange(w, r) {
 		return
 	}
 	defer h.access.Unlock()
+	if e := h.control.Get("preferences", i.User.ID, &p); e != nil && !errors.Is(e, sql.ErrNoRows) {
+		unavailable(w, e)
+		return
+	}
+	if !decodePatch(w, r, &p) {
+		return
+	}
+	if p.Favorites == nil {
+		p.Favorites = []string{}
+	}
+	if len(p.Theme) == 0 || len(p.Theme) > 64 || p.FontSize < 8 || p.FontSize > 32 || len(p.Favorites) > 200 {
+		invalid(w, errors.New("invalid preferences"))
+		return
+	}
 	if e := h.control.Save(i.User.ID, "preferences", i.User.ID, i.User.ID, p); e != nil {
 		unavailable(w, e)
 		return

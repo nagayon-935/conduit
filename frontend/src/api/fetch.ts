@@ -44,7 +44,11 @@ export async function apiFetch<T>(
     } catch {
       /* use HTTP status */
     }
-    if (response.status === 401 && url !== "/api/auth/login")
+    if (
+      response.status === 401 &&
+      url !== "/api/auth/login" &&
+      url !== "/api/auth/me"
+    )
       window.dispatchEvent(new Event("conduit:reauthenticate"));
     throw new ApiFailure(body.error, response.status, body.code);
   }
@@ -60,6 +64,3 @@ export function mutate<T>(
 ): Promise<T> {
   return apiFetch<T>(url, { method, body: JSON.stringify(body), signal });
 }
-
-// Legacy components share the same structured error until they are migrated.
-export { ApiFailure as ApiRequestError };

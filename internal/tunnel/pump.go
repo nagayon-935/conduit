@@ -12,15 +12,13 @@ import (
 )
 
 type PumpConfig struct {
-	Authorize           func(activity bool) bool
-	WriteTimeout        time.Duration
-	BackpressureTimeout time.Duration
+	Authorize    func(activity bool) bool
+	WriteTimeout time.Duration
 }
 
 func DefaultPumpConfig() PumpConfig {
 	return PumpConfig{
-		WriteTimeout:        10 * time.Second,
-		BackpressureTimeout: 50 * time.Millisecond,
+		WriteTimeout: 10 * time.Second,
 	}
 }
 
@@ -32,15 +30,15 @@ type wsMessage struct {
 }
 
 // StartSessionPumps launches goroutines that live for the entire session lifetime:
-//   - sshToClientPump: SSH stdout → sess.ToClient
+//   - sshToClientPumpDrained: SSH stdout → sess.ToClient
 //   - readPump: sess.ToClient → broadcast to all WebSockets
 //   - StartStdinForwarder: sess.FromClient → SSH stdin
 //
 // Must be called exactly once per session (enforced by sess.StartOnce at call site).
-func StartSessionPumps(ctx context.Context, sess *session.Session, cfg PumpConfig) {
+func StartSessionPumps(ctx context.Context, sess *session.Session, _ PumpConfig) {
 	drained := make(chan struct{})
-	go sshToClientPumpDrained(ctx, sess, cfg, drained)
-	go func() { defer close(drained); readPump(ctx, sess, cfg) }()
+	go sshToClientPumpDrained(ctx, sess, drained)
+	go func() { defer close(drained); readPump(ctx, sess) }()
 	StartStdinForwarder(ctx, sess)
 }
 
@@ -54,12 +52,7 @@ func StartConnectionPump(connID string, ws *websocket.Conn, sess *session.Sessio
 
 const sshReadBufSize = 32 * 1024 // 32 KB
 
-// sshToClientPump reads SSH stdout and pushes bytes into sess.ToClient.
-func sshToClientPump(ctx context.Context, sess *session.Session, cfg PumpConfig) {
-	sshToClientPumpDrained(ctx, sess, cfg, nil)
-}
-
-func sshToClientPumpDrained(ctx context.Context, sess *session.Session, cfg PumpConfig, drained <-chan struct{}) {
+func sshToClientPumpDrained(ctx context.Context, sess *session.Session, drained <-chan struct{}) {
 	buf := make([]byte, sshReadBufSize)
 	for {
 		n, err := sess.Stdout.Read(buf)
@@ -108,7 +101,7 @@ func sshToClientPumpDrained(ctx context.Context, sess *session.Session, cfg Pump
 
 // readPump reads from sess.ToClient and broadcasts to all connected WebSockets.
 // This is a session-level goroutine – runs until the session terminates.
-func readPump(ctx context.Context, sess *session.Session, cfg PumpConfig) {
+func readPump(ctx context.Context, sess *session.Session) {
 	for {
 		select {
 		case <-ctx.Done():

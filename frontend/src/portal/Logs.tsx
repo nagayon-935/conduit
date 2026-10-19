@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { apiFetch } from "../api/fetch";
-import type { Log } from "../portalTypes";
+import type { ApiError, Log } from "../portalTypes";
 import { Dialog, ErrorMessage, useData, date } from "./common";
 import "asciinema-player/dist/bundle/asciinema-player.css";
 
@@ -17,7 +17,18 @@ function Playback({ url, onClose }: { url: string; onClose: () => void }) {
       fetch(url, { credentials: "same-origin", signal: controller.signal }),
     ])
       .then(async ([module, response]) => {
-        if (!response.ok) throw new Error("録画を読み込めませんでした");
+        if (!response.ok) {
+          if (response.status === 401)
+            window.dispatchEvent(new Event("conduit:reauthenticate"));
+          let message = "録画を読み込めませんでした";
+          try {
+            const body = (await response.json()) as Partial<ApiError>;
+            if (body.error) message = body.error;
+          } catch {
+            /* use default message */
+          }
+          throw new Error(message);
+        }
         const blob = await response.blob();
         if (disposed || !container.current) return;
         objectURL = URL.createObjectURL(blob);
@@ -27,7 +38,8 @@ function Playback({ url, onClose }: { url: string; onClose: () => void }) {
         });
       })
       .catch((e) => {
-        if (!disposed) setError((e as Error).message);
+        if (!disposed && !controller.signal.aborted)
+          setError((e as Error).message);
       });
     return () => {
       disposed = true;
@@ -54,6 +66,10 @@ export function Logs({ admin }: { admin: boolean }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [playback, setPlayback] = useState("");
+  useEffect(() => {
+    setExtra([]);
+    setCursor(null);
+  }, [prefix, initial.data]);
   const entries = [...initial.data.items, ...extra];
   const next = cursor ?? initial.data.next_cursor;
   async function more() {

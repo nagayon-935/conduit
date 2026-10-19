@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"database/sql"
 	"errors"
 	"flag"
 	"fmt"
@@ -60,28 +61,21 @@ func offline(args []string) error {
 			return e
 		}
 	} else {
-		users, e := s.Users()
+		u, e := s.UserByLogin(*login)
+		if errors.Is(e, sql.ErrNoRows) {
+			return errors.New("login not found")
+		}
 		if e != nil {
 			return e
 		}
-		found := false
-		for _, u := range users {
-			if u.Login == control.Normalize(*login) {
-				hash, e := control.HashPassword(password)
-				if e != nil {
-					return e
-				}
-				u.Hash = hash
-				u.MustChange = true
-				if e = s.SaveUser("offline", u); e != nil {
-					return e
-				}
-				found = true
-				break
-			}
+		hash, e := control.HashPassword(password)
+		if e != nil {
+			return e
 		}
-		if !found {
-			return errors.New("login not found")
+		u.Hash = hash
+		u.MustChange = true
+		if e = s.SaveUser("offline", u); e != nil {
+			return e
 		}
 	}
 	fmt.Fprintln(os.Stderr, "Account updated. Password change is required on next login.")

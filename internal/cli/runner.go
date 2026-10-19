@@ -22,7 +22,6 @@ type SSHArgs struct {
 	Host         string
 	Port         int
 	AuthType     string
-	Password     string
 	Identity     string
 	Passphrase   string
 	Jump         *JumpArgs
@@ -35,7 +34,6 @@ type JumpArgs struct {
 	Host       string
 	Port       int
 	AuthType   string
-	Password   string
 	Identity   string
 	Passphrase string
 }
@@ -128,8 +126,25 @@ func (r *Runner) Run(ctx context.Context, args SSHArgs) (int, error) {
 	return 0, nil
 }
 
+func validateSSHConfigToken(name, v string) error {
+	if v == "" || strings.ContainsAny(v, " \t\r\n\x00") || strings.HasPrefix(v, "-") {
+		return fmt.Errorf("invalid %s %q", name, v)
+	}
+	return nil
+}
+
 // writeHostBlock writes a Host block into the ssh_config builder.
 func (r *Runner) writeHostBlock(ctx context.Context, b *strings.Builder, tmpDir, alias, user, host string, port int, authType, identity, passphrase, proxyJump string) error {
+	if err := validateSSHConfigToken("user", user); err != nil {
+		return err
+	}
+	if err := validateSSHConfigToken("host", host); err != nil {
+		return err
+	}
+	if err := validateSSHConfigToken("known_hosts", r.cfg.KnownHosts); err != nil {
+		return err
+	}
+
 	fmt.Fprintf(b, "Host %s\n", alias)
 	fmt.Fprintf(b, "    HostName %s\n", host)
 	fmt.Fprintf(b, "    Port %d\n", port)
@@ -145,6 +160,7 @@ func (r *Runner) writeHostBlock(ctx context.Context, b *strings.Builder, tmpDir,
 		if err != nil {
 			return fmt.Errorf("generate key pair: %w", err)
 		}
+		defer clear(privPEM)
 		r.logger.Debug("signing certificate via vault", "alias", alias, "principal", user)
 		cert, err := r.vaultClient.SignPublicKey(ctx, pubOpenSSH, user)
 		if err != nil {
@@ -166,12 +182,17 @@ func (r *Runner) writeHostBlock(ctx context.Context, b *strings.Builder, tmpDir,
 		if err != nil {
 			return fmt.Errorf("read identity file %q: %w", identity, err)
 		}
+		defer clear(keyData)
 		// If a passphrase is provided, decrypt the key so ssh does not need to prompt.
 		if passphrase != "" {
-			keyData, err = decryptPrivateKey(keyData, []byte(passphrase))
+			passBytes := []byte(passphrase)
+			defer clear(passBytes)
+			decrypted, err := decryptPrivateKey(keyData, passBytes)
 			if err != nil {
 				return fmt.Errorf("decrypt identity file: %w", err)
 			}
+			defer clear(decrypted)
+			keyData = decrypted
 		}
 		keyPath := filepath.Join(tmpDir, alias+"_key")
 		if err := os.WriteFile(keyPath, keyData, 0600); err != nil {

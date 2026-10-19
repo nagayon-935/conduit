@@ -38,11 +38,17 @@ func main() {
 		}
 		return
 	}
+	if err := run(); err != nil {
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	// Step 1: Load configuration from environment.
 	cfg, err := config.Load()
 	if err != nil {
 		slog.Error("failed to load configuration", "error", err)
-		os.Exit(1)
+		return err
 	}
 
 	slog.Info("configuration loaded",
@@ -58,33 +64,41 @@ func main() {
 	vaultClient, err := vault.NewClient(cfg.VaultAddr, cfg.VaultToken.Value(), cfg.VaultSSHMount, cfg.VaultSSHRole)
 	if err != nil {
 		slog.Error("failed to create vault client", "error", err)
-		os.Exit(1)
+		return err
 	}
 
 	dialer := sshconn.NewDialer(cfg.KnownHostsPath)
 	sessionManager := session.NewManager(cfg)
 
 	if !cfg.DevHTTP && cfg.KnownHostsPath == "" {
-		slog.Error("KNOWN_HOSTS_PATH is required (except explicit CONDUIT_DEV_HTTP=true)")
-		os.Exit(1)
+		err := errors.New("KNOWN_HOSTS_PATH is required (except explicit CONDUIT_DEV_HTTP=true)")
+		slog.Error(err.Error())
+		return err
 	}
 	if cfg.PublicURL != "" {
 		u, e := url.Parse(cfg.PublicURL)
 		if e != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || (!cfg.DevHTTP && u.Scheme != "https") || (u.Scheme != "http" && u.Scheme != "https") {
-			slog.Error("PUBLIC_URL must be an HTTPS origin")
-			os.Exit(1)
+			err := errors.New("PUBLIC_URL must be an HTTPS origin")
+			slog.Error(err.Error())
+			return err
 		}
 	}
-	for _, c := range append(append([]string{}, cfg.AllowedCIDRs...), cfg.TrustedProxyCIDRs...) {
+	for _, c := range cfg.AllowedCIDRs {
 		if _, e := netip.ParsePrefix(c); e != nil {
 			slog.Error("invalid SSH_ALLOWED_CIDRS entry", "cidr", c)
-			os.Exit(1)
+			return e
+		}
+	}
+	for _, c := range cfg.TrustedProxyCIDRs {
+		if _, e := netip.ParsePrefix(c); e != nil {
+			slog.Error("invalid TRUSTED_PROXY_CIDRS entry", "cidr", c)
+			return e
 		}
 	}
 	store, err := control.Open(cfg.DBPath)
 	if err != nil {
 		slog.Error("failed to open identity database", "error", err)
-		os.Exit(1)
+		return err
 	}
 	defer store.Close()
 
@@ -112,6 +126,7 @@ func main() {
 	// Step 5: Serve with graceful shutdown on SIGTERM / SIGINT.
 	shutdownCh := make(chan os.Signal, 1)
 	signal.Notify(shutdownCh, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(shutdownCh)
 
 	serverErrCh := make(chan error, 1)
 	go func() {
@@ -126,12 +141,12 @@ func main() {
 		slog.Info("shutdown signal received", "signal", sig)
 	case err := <-serverErrCh:
 		slog.Error("server error", "error", err)
-		rootCancel()
-		os.Exit(1)
+		return err
 	}
 
-	// Cancel the root context to stop GC and any background work.
+	// Cancel the root context and close active WebSocket/SSH sessions before draining HTTP.
 	rootCancel()
+	handler.Close()
 
 	// Give in-flight requests up to the configured timeout to complete.
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
@@ -139,8 +154,9 @@ func main() {
 
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		slog.Error("graceful shutdown failed", "error", err)
-		os.Exit(1)
+		return err
 	}
 
 	slog.Info("server shut down cleanly")
+	return nil
 }

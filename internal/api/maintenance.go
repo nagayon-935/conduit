@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/nagayon-935/conduit/internal/control"
 )
 
 func (h *Handler) Close() {
@@ -41,22 +43,50 @@ func (h *Handler) StartMaintenance(ctx context.Context) {
 		}
 	}()
 }
+
+type recordingCast struct {
+	ID, Path string
+	At       int64
+	Size     int64
+}
+
 func (h *Handler) retain() error {
 	p := h.policy()
 	now := time.Now()
+	base, e := filepath.Abs(h.config.RecordingDir)
+	if e != nil {
+		return e
+	}
+	if e := h.retainRecordings(p, now, base); e != nil {
+		return e
+	}
+	if e := h.retainExpiredRecords(p, now, base); e != nil {
+		return e
+	}
+	return h.retainOrphanedCasts(now)
+}
+
+func (h *Handler) removeCastFile(c recordingCast, base string) error {
+	path, e := filepath.Abs(c.Path)
+	if e != nil || !strings.HasPrefix(path, base+string(filepath.Separator)) {
+		return nil
+	}
+	if e = os.Remove(path); e != nil && !os.IsNotExist(e) {
+		return e
+	}
+	_, e = h.control.DB.Exec("UPDATE ssh_session_records SET path='' WHERE id=?", c.ID)
+	return e
+}
+
+func (h *Handler) retainRecordings(p control.Policy, now time.Time, base string) error {
 	rows, e := h.control.DB.Query("SELECT id,path,started FROM ssh_session_records WHERE ended IS NOT NULL AND path<>'' ORDER BY started ASC")
 	if e != nil {
 		return e
 	}
-	type cast struct {
-		ID, Path string
-		At       int64
-		Size     int64
-	}
-	files := []cast{}
+	files := []recordingCast{}
 	var total int64
 	for rows.Next() {
-		var c cast
+		var c recordingCast
 		if e = rows.Scan(&c.ID, &c.Path, &c.At); e != nil {
 			rows.Close()
 			return e
@@ -73,34 +103,29 @@ func (h *Handler) retain() error {
 		return e
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].At < files[j].At })
-	base, e := filepath.Abs(h.config.RecordingDir)
-	if e != nil {
-		return e
-	}
+	cutoff := now.Add(-time.Duration(p.RecordingDays) * 24 * time.Hour).Unix()
 	for _, c := range files {
-		if c.At >= now.Add(-time.Duration(p.RecordingDays)*24*time.Hour).Unix() && total <= p.RecordingBytes {
+		if c.At >= cutoff && total <= p.RecordingBytes {
 			continue
 		}
-		path, e := filepath.Abs(c.Path)
-		if e != nil || !strings.HasPrefix(path, base+string(filepath.Separator)) {
-			continue
-		}
-		if e = os.Remove(path); e != nil && !os.IsNotExist(e) {
-			return e
-		}
-		if _, e = h.control.DB.Exec("UPDATE ssh_session_records SET path='' WHERE id=?", c.ID); e != nil {
+		if e := h.removeCastFile(c, base); e != nil {
 			return e
 		}
 		total -= c.Size
 	}
+	return nil
+}
+
+func (h *Handler) retainExpiredRecords(p control.Policy, now time.Time, base string) error {
 	// Remove casts before deleting their logs, so retention cannot orphan files.
-	old, e := h.control.DB.Query("SELECT id,path FROM ssh_session_records WHERE ended IS NOT NULL AND started<? AND path<>''", now.Add(-time.Duration(p.LogDays)*24*time.Hour).Unix())
+	logCutoff := now.Add(-time.Duration(p.LogDays) * 24 * time.Hour).Unix()
+	old, e := h.control.DB.Query("SELECT id,path FROM ssh_session_records WHERE ended IS NOT NULL AND started<? AND path<>''", logCutoff)
 	if e != nil {
 		return e
 	}
-	paths := []cast{}
+	paths := []recordingCast{}
 	for old.Next() {
-		var c cast
+		var c recordingCast
 		if e = old.Scan(&c.ID, &c.Path); e != nil {
 			old.Close()
 			return e
@@ -113,18 +138,11 @@ func (h *Handler) retain() error {
 		return e
 	}
 	for _, c := range paths {
-		path, e := filepath.Abs(c.Path)
-		if e != nil || !strings.HasPrefix(path, base+string(filepath.Separator)) {
-			continue
-		}
-		if e = os.Remove(path); e != nil && !os.IsNotExist(e) {
-			return e
-		}
-		if _, e = h.control.DB.Exec("UPDATE ssh_session_records SET path='' WHERE id=?", c.ID); e != nil {
+		if e := h.removeCastFile(c, base); e != nil {
 			return e
 		}
 	}
-	if _, e = h.control.DB.Exec("DELETE FROM ssh_session_records WHERE ended IS NOT NULL AND started<? AND path=''", now.Add(-time.Duration(p.LogDays)*24*time.Hour).Unix()); e != nil {
+	if _, e = h.control.DB.Exec("DELETE FROM ssh_session_records WHERE ended IS NOT NULL AND started<? AND path=''", logCutoff); e != nil {
 		return e
 	}
 	if _, e = h.control.DB.Exec("DELETE FROM audit_events WHERE at<?", now.Add(-time.Duration(p.AuditDays)*24*time.Hour).Unix()); e != nil {
@@ -150,6 +168,10 @@ func (h *Handler) retain() error {
 			}
 		}
 	}
+	return nil
+}
+
+func (h *Handler) retainOrphanedCasts(now time.Time) error {
 	entries, e := os.ReadDir(h.config.RecordingDir)
 	if os.IsNotExist(e) {
 		return nil

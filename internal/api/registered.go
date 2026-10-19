@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/x509"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -26,6 +27,28 @@ type credentials struct {
 	Passphrase string `json:"passphrase,omitempty"`
 }
 
+// classifyDialError maps a (possibly deeply wrapped) SSH dial error to a short,
+// user-facing message. Raw transport errors may contain peer-provided secrets,
+// so only this classification is persisted or returned.
+func classifyDialError(err error) string {
+	switch {
+	case errors.Is(err, sshconn.ErrPassphraseRequired):
+		return "This private key requires a passphrase."
+	case errors.Is(err, x509.IncorrectPasswordError):
+		return "Incorrect passphrase for the private key."
+	case strings.Contains(err.Error(), "unable to authenticate"):
+		return "Authentication failed. Check your username, password, or key."
+	case strings.Contains(err.Error(), "connection refused"):
+		return "Connection refused."
+	case errors.Is(err, context.DeadlineExceeded), strings.Contains(err.Error(), "i/o timeout"):
+		return "Connection timed out."
+	case strings.Contains(err.Error(), "no route to host"):
+		return "Could not reach the host."
+	default:
+		return "SSH connection failed. See connection logs for details."
+	}
+}
+
 func (h *Handler) pin(ctx context.Context, host string) (string, error) {
 	ips, e := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	if e != nil || len(ips) == 0 {
@@ -33,23 +56,22 @@ func (h *Handler) pin(ctx context.Context, host string) (string, error) {
 	}
 	for _, ip := range ips {
 		ip = ip.Unmap()
-		if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip == netip.MustParseAddr("fd00:ec2::254") || (!h.config.DevHTTP && ip.IsLoopback()) {
+		if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip == netip.MustParseAddr("fd00:ec2::254") || (!h.config.DevHTTP && ip.IsLoopback()) {
 			return "", errors.New("接続先のアドレスは許可されていません")
 		}
-		allowed := false
+	}
+	for _, ip := range ips {
+		ip = ip.Unmap()
 		for _, cidr := range h.config.AllowedCIDRs {
 			p, e := netip.ParsePrefix(cidr)
 			if e == nil && p.Contains(ip) {
-				allowed = true
-				break
+				return ip.String(), nil
 			}
 		}
-		if !allowed {
-			return "", errors.New("接続先のアドレスは SSH_ALLOWED_CIDRS に含まれていません")
-		}
 	}
-	return ips[0].Unmap().String(), nil
+	return "", errors.New("接続先のアドレスは SSH_ALLOWED_CIDRS に含まれていません")
 }
+
 func (h *Handler) buildAuth(ctx context.Context, a control.Account, c credentials) (sshconn.ConnectRequest, error) {
 	req := sshconn.ConnectRequest{User: a.Username, AuthType: a.AuthType}
 	switch a.AuthType {
@@ -90,6 +112,103 @@ func (h *Handler) buildAuth(ctx context.Context, a control.Account, c credential
 	}
 	return req, nil
 }
+
+type connectPlan struct {
+	account     control.Account
+	target      control.Target
+	jumpAccount control.Account
+	jumpTarget  control.Target
+}
+
+func (h *Handler) authorizeConnectLocked(w http.ResponseWriter, uid, accountID string, jumpCreds credentials) (connectPlan, bool) {
+	var plan connectPlan
+	a, t, e := h.account(uid, accountID, false)
+	if e != nil {
+		missing(w)
+		return plan, false
+	}
+	plan.account, plan.target = a, t
+	if t.JumpAccountID != "" {
+		ja, jt, e := h.jump(t)
+		if e != nil || jt.JumpAccountID != "" {
+			missing(w)
+			return plan, false
+		}
+		plan.jumpAccount, plan.jumpTarget = ja, jt
+	} else if jumpCreds.Password != "" || jumpCreds.Key != "" || jumpCreds.Passphrase != "" {
+		invalid(w, errors.New("no jump is configured"))
+		return plan, false
+	}
+	all := h.sessions.List()
+	own := 0
+	for _, s := range all {
+		if s.OwnerUserID == uid {
+			own++
+		}
+	}
+	if own >= 32 || len(all)+len(h.pending) >= 256 {
+		apiError(w, 429, "接続数の上限に達しました", "SESSION_LIMIT")
+		return plan, false
+	}
+	return plan, true
+}
+
+func (h *Handler) prepareDialRequest(ctx context.Context, w http.ResponseWriter, plan connectPlan, creds, jumpCreds credentials) (sshconn.ConnectRequest, bool) {
+	// All endpoint values come from registration. The checked IP is passed to the
+	// transport directly; SSH host-key verification still uses the original host.
+	ip, e := h.pin(ctx, plan.target.Host)
+	if e != nil {
+		invalid(w, e)
+		return sshconn.ConnectRequest{}, false
+	}
+	dialReq, e := h.buildAuth(ctx, plan.account, creds)
+	if e != nil {
+		dialReq.ClearSecrets()
+		apiError(w, 502, e.Error(), "AUTH_SETUP_ERROR")
+		return sshconn.ConnectRequest{}, false
+	}
+	dialReq.Host, dialReq.Port, dialReq.DialIP = plan.target.Host, plan.target.Port, ip
+	if plan.target.JumpAccountID != "" {
+		jip, e := h.pin(ctx, plan.jumpTarget.Host)
+		if e != nil {
+			dialReq.ClearSecrets()
+			invalid(w, e)
+			return sshconn.ConnectRequest{}, false
+		}
+		jump, e := h.buildAuth(ctx, plan.jumpAccount, jumpCreds)
+		if e != nil {
+			jump.ClearSecrets()
+			dialReq.ClearSecrets()
+			apiError(w, 502, e.Error(), "AUTH_SETUP_ERROR")
+			return sshconn.ConnectRequest{}, false
+		}
+		dialReq.JumpHost, dialReq.JumpPort, dialReq.JumpDialIP = plan.jumpTarget.Host, plan.jumpTarget.Port, jip
+		dialReq.JumpUser, dialReq.JumpAuthType = plan.jumpAccount.Username, plan.jumpAccount.AuthType
+		dialReq.JumpPassword = jump.Password
+		dialReq.JumpPrivateKey, dialReq.JumpCertificate = jump.PrivateKey, jump.Certificate
+		dialReq.JumpUserPrivateKey, dialReq.JumpUserPrivateKeyPassphrase = jump.UserPrivateKey, jump.UserPrivateKeyPassphrase
+	}
+	return dialReq, true
+}
+
+func (h *Handler) verifyPlanUnchangedLocked(w http.ResponseWriter, ctx context.Context, i identity, id string, plan connectPlan) bool {
+	_, u, e := h.control.Login(i.Login.Hash)
+	a2, t2, e2 := h.account(i.User.ID, plan.account.ID, false)
+	_, stillPending := h.pending[id]
+	if e != nil || u.Version != i.User.Version || e2 != nil || a2 != plan.account || t2 != plan.target || !stillPending || ctx.Err() != nil {
+		apiError(w, 409, "接続中に権限または設定が変更されました", "ACCESS_CHANGED")
+		return false
+	}
+	if plan.target.JumpAccountID != "" {
+		ja2, jt2, e := h.jump(plan.target)
+		if e != nil || ja2 != plan.jumpAccount || jt2 != plan.jumpTarget {
+			apiError(w, 409, "踏み台の設定が変更されました", "ACCESS_CHANGED")
+			return false
+		}
+	}
+	return true
+}
+
 func (h *Handler) connectRegistered(w http.ResponseWriter, r *http.Request) {
 	i := who(r)
 	var req struct {
@@ -103,37 +222,9 @@ func (h *Handler) connectRegistered(w http.ResponseWriter, r *http.Request) {
 	if !h.beginChange(w, r) {
 		return
 	}
-	a, t, e := h.account(i.User.ID, req.AccountID, false)
-	if e != nil {
+	plan, ok := h.authorizeConnectLocked(w, i.User.ID, req.AccountID, req.JumpCredentials)
+	if !ok {
 		h.access.Unlock()
-		missing(w)
-		return
-	}
-	var ja control.Account
-	var jt control.Target
-	if t.JumpAccountID != "" {
-		ja, jt, e = h.jump(t)
-		if e != nil || jt.JumpAccountID != "" {
-			h.access.Unlock()
-			missing(w)
-			return
-		}
-	}
-	if t.JumpAccountID == "" && (req.JumpCredentials.Password != "" || req.JumpCredentials.Key != "" || req.JumpCredentials.Passphrase != "") {
-		h.access.Unlock()
-		invalid(w, errors.New("no jump is configured"))
-		return
-	}
-	all := h.sessions.List()
-	own := 0
-	for _, s := range all {
-		if s.OwnerUserID == i.User.ID {
-			own++
-		}
-	}
-	if own >= 32 || len(all)+len(h.pending) >= 256 {
-		h.access.Unlock()
-		apiError(w, 429, "接続数の上限に達しました", "SESSION_LIMIT")
 		return
 	}
 	id := control.Random()
@@ -142,38 +233,14 @@ func (h *Handler) connectRegistered(w http.ResponseWriter, r *http.Request) {
 	h.access.Unlock()
 	defer cancel()
 	defer func() { h.access.Lock(); delete(h.pending, id); h.access.Unlock() }()
-	// All endpoint values come from registration. The checked IP is passed to the
-	// transport directly; SSH host-key verification still uses the original host.
-	ip, e := h.pin(ctx, t.Host)
-	if e != nil {
-		invalid(w, e)
+
+	dialReq, ok := h.prepareDialRequest(ctx, w, plan, req.Credentials, req.JumpCredentials)
+	if !ok {
 		return
 	}
-	dialReq, e := h.buildAuth(ctx, a, req.Credentials)
 	defer dialReq.ClearSecrets()
-	if e != nil {
-		apiError(w, 502, e.Error(), "AUTH_SETUP_ERROR")
-		return
-	}
-	dialReq.Host, dialReq.Port, dialReq.DialIP = t.Host, t.Port, ip
-	if t.JumpAccountID != "" {
-		jip, e := h.pin(ctx, jt.Host)
-		if e != nil {
-			invalid(w, e)
-			return
-		}
-		jump, e := h.buildAuth(ctx, ja, req.JumpCredentials)
-		defer jump.ClearSecrets()
-		if e != nil {
-			apiError(w, 502, e.Error(), "AUTH_SETUP_ERROR")
-			return
-		}
-		dialReq.JumpHost, dialReq.JumpPort, dialReq.JumpDialIP = jt.Host, jt.Port, jip
-		dialReq.JumpUser, dialReq.JumpAuthType = ja.Username, ja.AuthType
-		dialReq.JumpPassword = jump.Password
-		dialReq.JumpPrivateKey, dialReq.JumpCertificate = jump.PrivateKey, jump.Certificate
-		dialReq.JumpUserPrivateKey, dialReq.JumpUserPrivateKeyPassphrase = jump.UserPrivateKey, jump.UserPrivateKeyPassphrase
-	}
+
+	a, t := plan.account, plan.target
 	client, sshSess, stdin, stdout, e := h.dialer.Dial(ctx, dialReq)
 	now := time.Now().Unix()
 	l := control.Log{ID: id, Owner: i.User.ID, AccountID: a.ID, SessionID: id, Host: t.Host, Port: t.Port, Username: a.Username, Started: now}
@@ -194,21 +261,9 @@ func (h *Handler) connectRegistered(w http.ResponseWriter, r *http.Request) {
 	sess.TargetAccountID = a.ID
 	h.access.Lock()
 	defer h.access.Unlock()
-	_, u, e := h.control.Login(i.Login.Hash)
-	a2, t2, e2 := h.account(i.User.ID, a.ID, false)
-	_, stillPending := h.pending[id]
-	if e != nil || u.Version != i.User.Version || e2 != nil || a2 != a || t2 != t || !stillPending || ctx.Err() != nil {
+	if !h.verifyPlanUnchangedLocked(w, ctx, i, id, plan) {
 		sess.Close()
-		apiError(w, 409, "接続中に権限または設定が変更されました", "ACCESS_CHANGED")
 		return
-	}
-	if t.JumpAccountID != "" {
-		ja2, jt2, e := h.jump(t)
-		if e != nil || ja2 != ja || jt2 != jt {
-			sess.Close()
-			apiError(w, 409, "踏み台の設定が変更されました", "ACCESS_CHANGED")
-			return
-		}
 	}
 	policy := h.policy()
 	sess.ConfigureLimits(time.Duration(policy.GraceMinutes)*time.Minute, time.Duration(policy.SSHIdleMinutes)*time.Minute)

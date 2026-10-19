@@ -161,7 +161,8 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := h.clientIP(r)
-	keys := []string{"ip:" + ip, "login:" + control.Normalize(req.Login)}
+	loginKey := "login:" + control.Normalize(req.Login)
+	keys := []string{"ip:" + ip, loginKey}
 	h.access.Lock()
 	now := time.Now()
 	for k, v := range h.limits {
@@ -181,23 +182,11 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if len(h.limits) > 10000 {
-		h.access.Unlock()
-		apiError(w, 429, "しばらく待ってからお試しください", "RATE_LIMITED")
-		return
-	}
-	for _, k := range keys {
-		v := h.limits[k]
-		if v.Count == 0 {
-			v.Until = now.Add(15 * time.Minute)
-		}
-		v.Count++
-		h.limits[k] = v
-	}
 	h.access.Unlock()
 	u, e := h.control.Authenticate(req.Login, req.Password)
 	if e != nil {
 		if errors.Is(e, control.ErrCredentials) {
+			h.recordFailedLogin(keys)
 			apiError(w, 401, "ログイン名またはパスワードが違います", "INVALID_LOGIN")
 		} else {
 			unavailable(w, e)
@@ -211,6 +200,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 401, "ログインし直してください", "INVALID_LOGIN")
 		return
 	}
+	delete(h.limits, loginKey)
 	if old, e := r.Cookie(h.cookieName()); e == nil {
 		hash := control.TokenHash(old.Value)
 		if e = h.control.Revoke(hash); e != nil {
@@ -227,6 +217,46 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	h.setCookie(w, token)
 	writeJSON(w, 200, map[string]any{"user": u, "csrf_token": csrf, "expires_at": time.Now().Add(time.Duration(h.policy().LoginHours) * time.Hour).Unix()})
 }
+
+func (h *Handler) recordFailedLogin(keys []string) {
+	h.access.Lock()
+	defer h.access.Unlock()
+	now := time.Now()
+	for _, k := range keys {
+		v, exists := h.limits[k]
+		if !exists || now.After(v.Until) {
+			if !exists && len(h.limits) >= 10000 {
+				h.evictLimitLocked(now)
+			}
+			v = loginLimit{Until: now.Add(15 * time.Minute)}
+		}
+		v.Count++
+		h.limits[k] = v
+	}
+}
+
+func (h *Handler) evictLimitLocked(now time.Time) {
+	for k, v := range h.limits {
+		if now.After(v.Until) {
+			delete(h.limits, k)
+		}
+	}
+	if len(h.limits) < 10000 {
+		return
+	}
+	var oldestKey string
+	var oldestUntil time.Time
+	for k, v := range h.limits {
+		if oldestKey == "" || v.Until.Before(oldestUntil) {
+			oldestKey = k
+			oldestUntil = v.Until
+		}
+	}
+	if oldestKey != "" {
+		delete(h.limits, oldestKey)
+	}
+}
+
 func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
 	i := who(r)
 	writeJSON(w, 200, map[string]any{"user": i.User, "csrf_token": i.Login.CSRF, "expires_at": i.Login.Created + int64(h.policy().LoginHours)*3600, "idle_expires_at": i.Login.Active + int64(h.policy().LoginIdleMinutes)*60, "reconnect_grace_minutes": h.policy().GraceMinutes})
@@ -310,11 +340,60 @@ func (h *Handler) secureRoutes() http.Handler {
 	mux.HandleFunc("GET /healthz", h.handleHealth)
 	mux.HandleFunc("GET /api/auth/csrf", h.csrf)
 	mux.HandleFunc("POST /api/auth/login", h.login)
-	for pattern, fn := range map[string]http.HandlerFunc{"GET /api/auth/me": h.me, "POST /api/auth/logout": h.logout, "POST /api/auth/password": h.password, "GET /api/app/targets": h.appTargets, "POST /api/app/sessions": h.connectRegistered, "GET /api/app/sessions": h.appSessions, "GET /api/app/sessions/{id}": h.appSession, "DELETE /api/app/sessions/{id}": h.endSession, "POST /api/app/sessions/{id}/ws-ticket": h.issueTicket, "GET /api/app/sessions/{id}/share-candidates": h.shareCandidates, "GET /api/app/sessions/{id}/shares": h.shares, "POST /api/app/sessions/{id}/shares": h.shares, "DELETE /api/app/sessions/{id}/shares/{share}": h.deleteShare, "GET /api/app/shared/{share}": h.shared, "POST /api/app/shared/{share}/ws-ticket": h.issueTicket, "GET /api/app/logs": h.appLogs, "GET /api/app/recordings/{id}": h.appRecording, "GET /api/app/preferences": h.preferences, "PATCH /api/app/preferences": h.preferences, "GET /ws": h.secureTerminal} {
+	userRoutes := map[string]http.HandlerFunc{
+		"GET /api/auth/me":                             h.me,
+		"POST /api/auth/logout":                        h.logout,
+		"POST /api/auth/password":                      h.password,
+		"GET /api/app/targets":                         h.appTargets,
+		"POST /api/app/sessions":                       h.connectRegistered,
+		"GET /api/app/sessions":                        h.appSessions,
+		"GET /api/app/sessions/{id}":                   h.appSession,
+		"DELETE /api/app/sessions/{id}":                h.endSession,
+		"POST /api/app/sessions/{id}/ws-ticket":        h.issueTicket,
+		"GET /api/app/sessions/{id}/share-candidates":  h.shareCandidates,
+		"GET /api/app/sessions/{id}/shares":            h.shares,
+		"POST /api/app/sessions/{id}/shares":           h.shares,
+		"DELETE /api/app/sessions/{id}/shares/{share}": h.deleteShare,
+		"GET /api/app/shared/{share}":                  h.shared,
+		"POST /api/app/shared/{share}/ws-ticket":       h.issueTicket,
+		"GET /api/app/logs":                            h.appLogs,
+		"GET /api/app/recordings/{id}":                 h.appRecording,
+		"GET /api/app/preferences":                     h.preferences,
+		"PATCH /api/app/preferences":                   h.preferences,
+		"GET /ws":                                      h.secureTerminal,
+	}
+	for pattern, fn := range userRoutes {
 		mux.HandleFunc(pattern, h.require(false, fn))
 	}
-	for pattern, fn := range map[string]http.HandlerFunc{"GET /api/admin/users": h.adminUsers, "POST /api/admin/users": h.adminUsers, "GET /api/admin/users/{id}": h.adminUser, "PATCH /api/admin/users/{id}": h.adminUser, "POST /api/admin/users/{id}/reset-password": h.adminUser, "GET /api/admin/targets": h.adminTargets, "POST /api/admin/targets": h.adminTargets, "GET /api/admin/targets/{id}": h.adminTarget, "PATCH /api/admin/targets/{id}": h.adminTarget, "GET /api/admin/targets/{target}/accounts": h.adminAccounts, "POST /api/admin/targets/{target}/accounts": h.adminAccounts, "GET /api/admin/targets/{target}/accounts/{id}": h.adminAccount, "PATCH /api/admin/targets/{target}/accounts/{id}": h.adminAccount, "GET /api/admin/access-grants": h.adminGrants, "PUT /api/admin/users/{user}/access-grants/{account}": h.adminGrants, "DELETE /api/admin/users/{user}/access-grants/{account}": h.adminGrants, "GET /api/admin/sessions": h.adminSessions, "DELETE /api/admin/sessions/{id}": h.endSession, "GET /api/admin/shares": h.adminShares,
-		"DELETE /api/admin/shares/{share}": h.deleteShare, "GET /api/admin/logs": h.appLogs, "GET /api/admin/recordings/{id}": h.appRecording, "GET /api/admin/audit-events": h.auditEvents, "GET /api/admin/settings": h.settings, "PATCH /api/admin/settings": h.settings, "GET /api/admin/health": h.adminHealth} {
+	adminRoutes := map[string]http.HandlerFunc{
+		"GET /api/admin/users":                                   h.adminUsers,
+		"POST /api/admin/users":                                  h.adminUsers,
+		"GET /api/admin/users/{id}":                              h.adminUser,
+		"PATCH /api/admin/users/{id}":                            h.adminUser,
+		"POST /api/admin/users/{id}/reset-password":              h.adminUser,
+		"GET /api/admin/targets":                                 h.adminTargets,
+		"POST /api/admin/targets":                                h.adminTargets,
+		"GET /api/admin/targets/{id}":                            h.adminTarget,
+		"PATCH /api/admin/targets/{id}":                          h.adminTarget,
+		"GET /api/admin/targets/{target}/accounts":               h.adminAccounts,
+		"POST /api/admin/targets/{target}/accounts":              h.adminAccounts,
+		"GET /api/admin/targets/{target}/accounts/{id}":          h.adminAccount,
+		"PATCH /api/admin/targets/{target}/accounts/{id}":        h.adminAccount,
+		"GET /api/admin/access-grants":                           h.adminGrants,
+		"PUT /api/admin/users/{user}/access-grants/{account}":    h.adminGrants,
+		"DELETE /api/admin/users/{user}/access-grants/{account}": h.adminGrants,
+		"GET /api/admin/sessions":                                h.adminSessions,
+		"DELETE /api/admin/sessions/{id}":                        h.endSession,
+		"GET /api/admin/shares":                                  h.adminShares,
+		"DELETE /api/admin/shares/{share}":                       h.deleteShare,
+		"GET /api/admin/logs":                                    h.appLogs,
+		"GET /api/admin/recordings/{id}":                         h.appRecording,
+		"GET /api/admin/audit-events":                            h.auditEvents,
+		"GET /api/admin/settings":                                h.settings,
+		"PATCH /api/admin/settings":                              h.settings,
+		"GET /api/admin/health":                                  h.adminHealth,
+	}
+	for pattern, fn := range adminRoutes {
 		mux.HandleFunc(pattern, h.require(true, fn))
 	}
 	gone := func(w http.ResponseWriter, r *http.Request) {

@@ -97,6 +97,7 @@ export function useTerminal(
   const terminalInstanceRef = useRef<Terminal | null>(null);
   const fitAddonInstanceRef = useRef<FitAddon | null>(null);
   const searchAddonInstanceRef = useRef<SearchAddon | null>(null);
+  const resizeObserverRef = useRef<ResizeObserver | null>(null);
   const currentThemeKeyRef = useRef<string>(currentThemeKey);
 
   const initTerminal = useCallback(() => {
@@ -143,9 +144,7 @@ export function useTerminal(
       }
     });
     ro.observe(terminalRef.current);
-
-    (term as Terminal & { _resizeObserver?: ResizeObserver })._resizeObserver =
-      ro;
+    resizeObserverRef.current = ro;
 
     terminalInstanceRef.current = term;
     fitAddonInstanceRef.current = fit;
@@ -162,9 +161,8 @@ export function useTerminal(
     const fit = fitAddonInstanceRef.current;
 
     if (term) {
-      const ro = (term as Terminal & { _resizeObserver?: ResizeObserver })
-        ._resizeObserver;
-      ro?.disconnect();
+      resizeObserverRef.current?.disconnect();
+      resizeObserverRef.current = null;
       fit?.dispose();
       term.dispose();
       terminalInstanceRef.current = null;
@@ -197,6 +195,7 @@ export function useTerminal(
       FONT_SIZE_MAX,
       Math.max(FONT_SIZE_MIN, current + delta),
     );
+    if (next === current) return;
     term.options.fontSize = next;
     fit.fit();
     preferencesRef.current.save({ font_size: next });
@@ -218,11 +217,15 @@ export function useTerminal(
     const term = terminalInstanceRef.current;
     if (!term) return;
     const key = themes[preferences.theme] ? preferences.theme : defaultThemeKey;
-    term.options.theme = themeToXterm(themes[key]);
-    term.options.fontSize = preferences.fontSize;
-    currentThemeKeyRef.current = key;
-    setCurrentThemeKey(key);
-    fitAddonInstanceRef.current?.fit();
+    if (currentThemeKeyRef.current !== key) {
+      term.options.theme = themeToXterm(themes[key]);
+      currentThemeKeyRef.current = key;
+      setCurrentThemeKey(key);
+    }
+    if (term.options.fontSize !== preferences.fontSize) {
+      term.options.fontSize = preferences.fontSize;
+      fitAddonInstanceRef.current?.fit();
+    }
   }, [preferences.theme, preferences.fontSize, terminal]);
 
   const search = useCallback(

@@ -73,17 +73,15 @@ Conduit のログインと SSH 認証を分離しています。同じ SSH 名�
 │   ├── server/          # Web サーバーのエントリポイント
 │   └── cli/             # conduit-cli のエントリポイント
 ├── internal/
-│   ├── api/             # HTTP ハンドラー (connect, terminal, sessions, share, logs, recordings)
+│   ├── api/             # HTTP ハンドラー (auth, targets, sessions, share, logs, recordings, policies)
 │   ├── cli/             # conduit-cli の設定・ssh 実行ロジック
 │   ├── config/          # 環境変数設定・シークレット型
 │   ├── control/         # 永続 DB・本人確認・利用者・対象・権限・監査
-│   ├── connlog/         # 旧ログ形式（移行用）
 │   ├── recording/       # asciinema v2 録画レコーダー
-│   ├── session/         # 所有者付き SSH 状態・GC
+│   ├── session/         # 所有者付き SSH 状態・GC・SafeConn
 │   ├── sshconn/         # 鍵生成・SSH ダイアル・ProxyJump・証明書サイナー
-│   ├── tunnel/          # WebSocket↔SSH ポンプ・PTY リサイズ・バックプレッシャー
+│   ├── tunnel/          # WebSocket↔SSH ポンプ・PTY リサイズ
 │   └── vault/           # Vault クライアント
-├── pkg/token/           # セッショントークン生成
 ├── tests/               # E2E 統合テスト
 └── frontend/            # React フロントエンド
     └── src/

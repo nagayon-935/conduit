@@ -3,12 +3,14 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"slices"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/nagayon-935/conduit/internal/control"
+	"github.com/nagayon-935/conduit/internal/session"
 	"github.com/nagayon-935/conduit/internal/tunnel"
 )
 
@@ -19,6 +21,18 @@ type socketAccess struct {
 type wsTicket struct {
 	Access  socketAccess
 	Expires time.Time
+}
+
+func sendWSExit(ws *session.SafeConn) {
+	if ws == nil {
+		return
+	}
+	type exitMsg struct {
+		Type string `json:"type"`
+	}
+	if err := ws.WriteJSON(exitMsg{Type: "exit"}); err != nil {
+		slog.Warn("sendWSExit: write failed", "error", err)
+	}
 }
 
 func (h *Handler) shareActive(id string) bool {
@@ -32,6 +46,25 @@ func (h *Handler) shareActive(id string) bool {
 	s, err := h.sessions.Get(v.SessionID)
 	return err == nil && !s.IsExpired()
 }
+
+func (h *Handler) activeShares(sessionID string) ([]control.Share, error) {
+	raw, err := h.control.Objects("share", sessionID)
+	if err != nil {
+		return nil, err
+	}
+	out := []control.Share{}
+	for _, b := range raw {
+		var v control.Share
+		if err = json.Unmarshal(b, &v); err != nil {
+			return nil, err
+		}
+		if h.shareActive(v.ID) {
+			out = append(out, v)
+		}
+	}
+	return out, nil
+}
+
 func (h *Handler) sharedSession(uid, id string) (control.Share, error) {
 	v, e := h.control.Share(id)
 	if e != nil || time.Now().Unix() >= v.Expires || !slices.Contains(v.Recipients, uid) {
@@ -120,16 +153,24 @@ func (h *Handler) secureTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	delete(h.tickets, key)
+	h.access.Unlock()
+
 	upgrader := h.upgrader
 	upgrader.CheckOrigin = h.originOK
 	upgrader.HandshakeTimeout = 5 * time.Second
 	ws, e := upgrader.Upgrade(w, r, nil)
 	if e != nil {
-		h.access.Unlock()
 		return
 	}
 	ws.SetReadLimit(64 * 1024)
-	id := generateConnID()
+	id := control.Random()
+
+	h.access.Lock()
+	if !h.socketAllowed(t.Access) {
+		h.access.Unlock()
+		ws.Close()
+		return
+	}
 	s, removed, e := h.sessions.Attach(t.Access.SessionID, id, ws, t.Access.ShareID != "")
 	if e != nil {
 		h.access.Unlock()
@@ -141,6 +182,7 @@ func (h *Handler) secureTerminal(w http.ResponseWriter, r *http.Request) {
 	h.access.Unlock()
 	defer func() { ws.Close(); s.RemoveWebSocket(id); h.access.Lock(); delete(h.sockets, id); h.access.Unlock() }()
 	cfg := tunnel.DefaultPumpConfig()
+	var lastTouch time.Time
 	cfg.Authorize = func(activity bool) bool {
 		h.access.Lock()
 		defer h.access.Unlock()
@@ -148,7 +190,12 @@ func (h *Handler) secureTerminal(w http.ResponseWriter, r *http.Request) {
 			return false
 		}
 		if activity && t.Access.ShareID == "" {
-			return h.control.Touch(t.Access.LoginHash) == nil
+			if now := time.Now(); now.Sub(lastTouch) >= 15*time.Second {
+				if h.control.Touch(t.Access.LoginHash) != nil {
+					return false
+				}
+				lastTouch = now
+			}
 		}
 		return true
 	}
@@ -168,7 +215,9 @@ func (h *Handler) secureTerminal(w http.ResponseWriter, r *http.Request) {
 			valid := h.socketAllowed(t.Access)
 			h.access.Unlock()
 			if !valid {
-				_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(4001, "authorization expired"), time.Now().Add(time.Second))
+				if sc := s.GetSafeConn(id); sc != nil {
+					_ = sc.WriteClose(4001, "authorization expired")
+				}
 				return
 			}
 		}
@@ -208,21 +257,10 @@ func (h *Handler) shares(w http.ResponseWriter, r *http.Request) {
 			missing(w)
 			return
 		}
-		raw, e := h.control.Objects("share", s.LogID)
+		out, e := h.activeShares(s.LogID)
 		if e != nil {
 			unavailable(w, e)
 			return
-		}
-		out := []control.Share{}
-		for _, b := range raw {
-			var v control.Share
-			if e = json.Unmarshal(b, &v); e != nil {
-				unavailable(w, e)
-				return
-			}
-			if h.shareActive(v.ID) {
-				out = append(out, v)
-			}
 		}
 		writeJSON(w, 200, out)
 		return

@@ -5,7 +5,7 @@ import {
   useCallback,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
-import { MAX_SEARCH_HISTORY } from "../constants";
+import { loadSearchHistory, pushSearchHistory } from "../utils/searchHistory";
 
 type SearchFn = (query: string, options?: { findNext?: boolean }) => boolean;
 
@@ -42,9 +42,22 @@ export function useSearchController(
   const [open, setOpen] = useState(false);
   const [query, setQueryState] = useState("");
   const [resultMsg, setResultMsg] = useState("");
-  const [history, setHistory] = useState<string[]>([]);
+  const [history, setHistory] = useState<string[]>(loadSearchHistory);
   const [showHistory, setShowHistory] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const selectFocusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+
+  useEffect(
+    () => () => {
+      if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
+      if (selectFocusTimerRef.current)
+        clearTimeout(selectFocusTimerRef.current);
+    },
+    [],
+  );
 
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -67,12 +80,7 @@ export function useSearchController(
   const runSearch = useCallback(
     (findNext: boolean) => {
       if (!query) return;
-      setHistory((prev) =>
-        [query, ...prev.filter((value) => value !== query)].slice(
-          0,
-          MAX_SEARCH_HISTORY,
-        ),
-      );
+      setHistory((prev) => pushSearchHistory(prev, query));
       setShowHistory(false);
       const found = search(query, { findNext });
       setResultMsg(found ? "" : "No results");
@@ -88,14 +96,22 @@ export function useSearchController(
   }, [history.length, query]);
 
   const onInputBlur = useCallback(() => {
-    setTimeout(() => setShowHistory(false), BLUR_HIDE_DELAY_MS);
+    if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
+    blurTimerRef.current = setTimeout(
+      () => setShowHistory(false),
+      BLUR_HIDE_DELAY_MS,
+    );
   }, []);
 
   const selectHistory = useCallback((q: string) => {
     setQueryState(q);
     setShowHistory(false);
     setResultMsg("");
-    setTimeout(() => inputRef.current?.focus(), 0);
+    if (selectFocusTimerRef.current) clearTimeout(selectFocusTimerRef.current);
+    selectFocusTimerRef.current = setTimeout(
+      () => inputRef.current?.focus(),
+      0,
+    );
   }, []);
 
   const onInputKeyDown = useCallback(

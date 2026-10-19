@@ -33,6 +33,33 @@ export function useData<T>(url: string, initial: T) {
     refresh: () => setVersion((value) => value + 1),
   };
 }
+export function useAction() {
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  async function run(action: () => Promise<void>) {
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      await action();
+      setMessage("保存しました");
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return { error, busy, message, run };
+}
+export function Feedback({ action }: { action: ReturnType<typeof useAction> }) {
+  return (
+    <>
+      <ErrorMessage message={action.error} />
+      {action.message && <p role="status">{action.message}</p>}
+    </>
+  );
+}
 export function ErrorMessage({ message }: { message: string }) {
   return message ? (
     <p className="portal-error" role="alert">

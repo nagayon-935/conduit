@@ -174,38 +174,6 @@ func dialTestSSH(t *testing.T, port int, privPEM []byte, certStr string) (*ssh.C
 
 // ---------- tests ----------
 
-func TestDrainOrDrop_SendsWhenCapacity(t *testing.T) {
-	t.Parallel()
-
-	ch := make(chan []byte, 10)
-	data := []byte("hello")
-	sent := DrainOrDrop(ch, data, 1*time.Millisecond)
-	if !sent {
-		t.Fatal("expected data to be sent, but it was dropped")
-	}
-	if len(ch) != 1 {
-		t.Errorf("expected len(ch)==1, got %d", len(ch))
-	}
-	got := <-ch
-	if !bytes.Equal(got, data) {
-		t.Errorf("data mismatch: got %q, want %q", got, data)
-	}
-}
-
-func TestDrainOrDrop_DropsWhenFull(t *testing.T) {
-	t.Parallel()
-
-	ch := make(chan []byte, 1)
-	ch <- []byte("first") // fill the channel
-	sent := DrainOrDrop(ch, []byte("second"), 1*time.Millisecond)
-	if sent {
-		t.Fatal("expected data to be dropped, but it was sent")
-	}
-	if len(ch) != 1 {
-		t.Errorf("expected len(ch)==1 (still the original), got %d", len(ch))
-	}
-}
-
 func TestResizePTY_SendsWindowChange(t *testing.T) {
 	t.Parallel()
 
@@ -260,11 +228,11 @@ func TestStartPumps_SSHToWebSocket(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// sshToClientPump だけを起動する。
-	// StartPumps を使うと readPump も同時に起動され、WSConn==nil のまま
+	// sshToClientPumpDrained だけを起動する。
+	// StartSessionPumps を使うと readPump も同時に起動され、WSConn==nil のまま
 	// sess.ToClient を先読みしてデータを捨てるためテストと競合する。
 	// このテストは「SSH stdout → ToClient チャンネル」の経路のみを検証する。
-	go sshToClientPump(ctx, realSess, DefaultPumpConfig())
+	go sshToClientPumpDrained(ctx, realSess, nil)
 
 	// Write data to the stdout pipe – sshToClientPump should forward it.
 	payload := []byte("hello from ssh")
@@ -440,7 +408,7 @@ func TestReadPump(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	go readPump(ctx, sess, DefaultPumpConfig())
+	go readPump(ctx, sess)
 
 	payload := []byte("broadcast-test")
 	sess.ToClient <- payload

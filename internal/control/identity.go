@@ -16,12 +16,16 @@ func (s *Store) User(id string) (User, error) {
 	return scanUser(s.DB.QueryRow("SELECT * FROM web_users WHERE id=?", id))
 }
 
+func (s *Store) UserByLogin(login string) (User, error) {
+	return scanUser(s.DB.QueryRow("SELECT * FROM web_users WHERE login=?", Normalize(login)))
+}
+
 var ErrCredentials = errors.New("invalid login or password")
 
 var ErrLoginExpired = errors.New("login expired")
 
 func (s *Store) Authenticate(login, password string) (User, error) {
-	u, err := scanUser(s.DB.QueryRow("SELECT * FROM web_users WHERE login=?", Normalize(login)))
+	u, err := s.UserByLogin(login)
 	if err != nil && err != sql.ErrNoRows {
 		return User{}, err
 	}

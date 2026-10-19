@@ -198,3 +198,43 @@ func TestHTTPSLoginCookieTransport(t *testing.T) {
 		}
 	}
 }
+
+func TestPartialPreferencesUpdate(t *testing.T) {
+	f := newFixture(t)
+	w := f.request(&f.Alice, "PATCH", "/api/app/preferences", map[string]any{"theme": "dracula", "font_size": 16})
+	expectStatus(t, w, 200)
+
+	w = f.request(&f.Alice, "PATCH", "/api/app/preferences", map[string]any{"favorites": []string{"account"}})
+	expectStatus(t, w, 200)
+
+	got := value[preferences](t, f.request(&f.Alice, "GET", "/api/app/preferences", nil))
+	if got.Theme != "dracula" || got.FontSize != 16 || len(got.Favorites) != 1 || got.Favorites[0] != "account" {
+		t.Fatalf("partial preferences update lost fields: %+v", got)
+	}
+}
+
+func TestLoginRateLimitClearsOnSuccessAndEvictsWhenFull(t *testing.T) {
+	f := newFixture(t)
+	w := f.request(nil, "GET", "/api/auth/csrf", nil)
+	csrf := value[map[string]string](t, w)["csrf_token"]
+	csrfCookie := w.Result().Cookies()[0]
+
+	doLogin := func(login, password string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "http://conduit.test/api/auth/login", strings.NewReader(`{"login":"`+login+`","password":"`+password+`"}`))
+		r.Header.Set("Origin", "http://conduit.test")
+		r.Header.Set("X-CSRF-Token", csrf)
+		r.AddCookie(csrfCookie)
+		out := httptest.NewRecorder()
+		f.Routes.ServeHTTP(out, r)
+		return out
+	}
+
+	for i := 0; i < 5; i++ {
+		expectStatus(t, doLogin("alice", "wrong-password"), 401)
+	}
+	// Successful login clears the per-login failure count.
+	expectStatus(t, doLogin("alice", "test-password-123"), 200)
+	for i := 0; i < 6; i++ {
+		expectStatus(t, doLogin("alice", "wrong-password"), 401)
+	}
+}

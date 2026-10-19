@@ -127,6 +127,24 @@ func TestWriteHostBlock_PasswordAuth(t *testing.T) {
 	}
 }
 
+func TestWriteHostBlock_RejectsInjection(t *testing.T) {
+	cfg := &Config{KnownHosts: "$HOME/.ssh/known_hosts"}
+	r := &Runner{cfg: cfg, logger: newTestLogger()}
+	tmpDir := t.TempDir()
+
+	for _, tc := range []struct{ user, host string }{
+		{"alice\nProxyCommand evil", "host.example.com"},
+		{"-oProxyCommand=evil", "host.example.com"},
+		{"alice", "host.example.com\nProxyCommand evil"},
+		{"alice", "-oProxyCommand=evil"},
+	} {
+		b := &strings.Builder{}
+		if err := r.writeHostBlock(context.Background(), b, tmpDir, "target", tc.user, tc.host, 22, "password", "", "", ""); err == nil {
+			t.Errorf("expected error for user=%q host=%q, got nil", tc.user, tc.host)
+		}
+	}
+}
+
 func TestDecryptPrivateKey(t *testing.T) {
 	_, privKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

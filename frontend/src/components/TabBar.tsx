@@ -1,6 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
-import type { LayoutType, Profile } from '../types';
-import { matchProfile } from '../utils/form';
+import type { LayoutType } from '../types';
 import './TabBar.css';
 
 export interface Tab {
@@ -23,14 +22,12 @@ interface TabBarProps {
   layoutType: LayoutType;
   paneTabIds: (string | null)[];
   onLayoutChange: (layout: LayoutType) => void;
-  profiles?: Profile[];
   onReorder?: (fromId: string, toId: string) => void;
 }
 
-function tabLabel(tab: Tab, profiles: Profile[] = []): string {
-  const matched = matchProfile(profiles, tab.host, tab.port, tab.user);
+function tabLabel(tab: Tab): string {
   const portSuffix = tab.port === 22 ? '' : `:${tab.port}`;
-  const label = tab.name || matched?.name || `${tab.user}@${tab.host}${portSuffix}`;
+  const label = tab.name || `${tab.user}@${tab.host}${portSuffix}`;
   return `${tab.tag ? `[${tab.tag}] ` : ''}${label}${tab.ended ? ' · 終了' : ''}`;
 }
 
@@ -61,7 +58,6 @@ export function TabBar({
   layoutType,
   paneTabIds,
   onLayoutChange,
-  profiles = [],
   onReorder,
 }: TabBarProps) {
   const [draggingId, setDraggingId] = useState<string | null>(null);
@@ -126,12 +122,12 @@ export function TabBar({
                 onDrop={() => { if (draggingId && draggingId !== tab.id) onReorder?.(draggingId, tab.id); setDraggingId(null); setDragOverId(null); }}
                 onDragEnd={() => { setDraggingId(null); setDragOverId(null); }}
                 onClick={() => onSelect(tab.id)}
-                title={tabLabel(tab, profiles)}
+                title={tabLabel(tab)}
               >
-                <span>{tabLabel(tab, profiles)}</span>
+                <span>{tabLabel(tab)}</span>
                 <button
                   className="tab-close"
-                  aria-label={`Close ${tabLabel(tab, profiles)}`}
+                  aria-label={`Close ${tabLabel(tab)}`}
                   onClick={(e) => { e.stopPropagation(); onClose(tab.id); }}
                 >✕</button>
               </div>
@@ -144,10 +140,10 @@ export function TabBar({
                 {paneSessions.map((tab, i) => (
                   <span key={tab.id} className="tab-split-group-entry" style={{ borderBottom: `2px solid ${tab.color || 'transparent'}` }}>
                     {i > 0 && <span className="tab-split-group-sep" aria-hidden="true">│</span>}
-                    <button className="ux-subtle" aria-pressed={activeId === tab.id} onClick={() => onSelect(tab.id)}>{tabLabel(tab, profiles)}</button>
+                    <button className="ux-subtle" aria-pressed={activeId === tab.id} onClick={() => onSelect(tab.id)}>{tabLabel(tab)}</button>
                     <button
                       className="tab-close"
-                      aria-label={`Close ${tabLabel(tab, profiles)}`}
+                      aria-label={`Close ${tabLabel(tab)}`}
                       onClick={(e) => { e.stopPropagation(); onClose(tab.id); }}
                     >✕</button>
                   </span>
@@ -174,12 +170,12 @@ export function TabBar({
                 onDrop={() => { if (draggingId && draggingId !== tab.id) onReorder?.(draggingId, tab.id); setDraggingId(null); setDragOverId(null); }}
                 onDragEnd={() => { setDraggingId(null); setDragOverId(null); }}
                 onClick={() => onSelect(tab.id)}
-                title={tabLabel(tab, profiles)}
+                title={tabLabel(tab)}
               >
-                <span>{tabLabel(tab, profiles)}</span>
+                <span>{tabLabel(tab)}</span>
                 <button
                   className="tab-close"
-                  aria-label={`Close ${tabLabel(tab, profiles)}`}
+                  aria-label={`Close ${tabLabel(tab)}`}
                   onClick={(e) => { e.stopPropagation(); onClose(tab.id); }}
                 >✕</button>
               </div>

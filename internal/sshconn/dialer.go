@@ -287,11 +287,8 @@ func (d *Dialer) Dial(ctx context.Context, req ConnectRequest) (client *ssh.Clie
 	return client, sess, stdin, stdout, nil
 }
 
-// dialSSHClient uses a cancellable TCP dial rather than leaving ssh.Dial
+// dialPinnedSSHClient uses a cancellable TCP dial rather than leaving ssh.Dial
 // running in a goroutine after the caller has already returned.
-func dialSSHClient(ctx context.Context, addr string, cfg *ssh.ClientConfig) (*ssh.Client, error) {
-	return dialPinnedSSHClient(ctx, addr, addr, cfg)
-}
 func dialPinnedSSHClient(ctx context.Context, dialAddr, addr string, cfg *ssh.ClientConfig) (*ssh.Client, error) {
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", dialAddr)
 	if err != nil {

@@ -1,150 +1,157 @@
 export type AuthType = "vault" | "password" | "pubkey";
 
-export interface ConnectRequest {
-  host: string;
-  port: number;
-  user: string;
-  auth_type: AuthType;
-  password?: string;
-  private_key?: string;
-  passphrase?: string;
-  // ProxyJump (omit or set jump_host='' to disable)
-  jump_host?: string;
-  jump_port?: number;
-  jump_user?: string;
-  jump_auth_type?: AuthType;
-  jump_password?: string;
-  jump_private_key?: string;
-  jump_passphrase?: string;
-}
-
-export interface ConnectResponse {
-  session_token: string;
-  expires_at: string;
-  message: string;
-}
+/** Terminal pane layout: single / side-by-side / top-bottom / 2×2 grid */
+export type LayoutType = "1" | "2v" | "2h" | "4";
 
 export interface ApiError {
   error: string;
   code: string;
 }
 
-// WebSocket control message envelope
-export type WsControlMessage =
-  | { type: "ping" }
-  | { type: "pong" }
-  | { type: "resize"; cols: number; rows: number }
-  | { type: "error"; message: string }
-  | { type: "exit"; reason?: string }
-  | { type: "session"; session: SessionInfo };
-
-export type AppState = "idle" | "connecting";
-
-/** Terminal pane layout: single / side-by-side / top-bottom / 2×2 grid */
-export type LayoutType = "1" | "2v" | "2h" | "4";
-
-// ── Frontend-only domain types ───────────────────────────────────────────
-
-export interface ProfileMetadata {
-  tag?: string;
-  color?: string;
-  favorite?: boolean;
-  rememberKeys?: boolean;
-}
-
-export interface Profile extends ProfileMetadata {
-  id: string;
-  name: string;
-  host: string;
-  port: number;
-  user: string;
-  authType: AuthType;
-  createdAt: string;
-  /** 保存済み秘密鍵の PEM 内容 */
-  privateKeyContent?: string;
-  /** 保存済み秘密鍵のファイル名（表示用） */
-  privateKeyName?: string;
-  jumpHost?: string;
-  jumpPort?: number;
-  jumpUser?: string;
-  jumpAuthType?: AuthType;
-  jumpPrivateKeyContent?: string;
-  jumpPrivateKeyName?: string;
-}
-
-export interface HistoryEntry {
-  host: string;
-  port: number;
-  user: string;
-  authType: AuthType;
-  connectedAt: string;
-}
-
-export interface StoredSession {
-  token: string;
-  expiresAt: string;
-  host: string;
-  port: number;
-  user: string;
-}
-
-export interface SessionInfo {
-  id: string;
-  grace_period_seconds: number;
-  end_reason?: string;
-  token: string;
-  host: string;
-  port: number;
-  user: string;
-  state: "connected" | "disconnected" | "terminated";
-  created_at: string;
-  expires_at: string;
-  ws_count: number;
-  viewer_count: number;
-}
-
-export interface ShareLink {
-  share_token: string;
-  expires_at: string;
-}
-
-export interface ShareResponse extends ShareLink {
-  share_token: string;
-  url: string;
-  expires_at: string;
-}
-
-/** A single terminal tab in the workspace. */
-export type ConnectionState =
-  | "connecting"
-  | "connected"
-  | "reconnecting"
-  | "disconnected"
-  | "ended";
-
-export interface SessionTab extends ProfileMetadata {
-  name?: string;
-  authType?: AuthType;
-  jumpHost?: string;
-  jumpPort?: number;
-  jumpUser?: string;
-  jumpAuthType?: AuthType;
-  privateKeyName?: string;
-  jumpPrivateKeyName?: string;
-  paused?: boolean;
-  ended?: boolean;
-  endReason?: string;
+export interface SessionTab {
   id: string;
   sessionToken: string;
   host: string;
   port: number;
   user: string;
   expiresAt: string;
-  gracePeriodSeconds?: number;
+  name?: string;
+  tag?: string;
+  color?: string;
+  ended?: boolean;
   /** Set when this tab is a read-only viewer connected via a share token. */
   shareToken?: string;
   shareCreator?: string;
   shareExpiresAt?: number;
+  viewerCount?: number;
   environment?: string;
   recording?: boolean;
+}
+
+export interface User {
+  id: string;
+  login: string;
+  display_name: string;
+  role: "admin" | "user";
+  enabled: boolean;
+  must_change_password: boolean;
+}
+
+export interface Identity {
+  user: User;
+  csrf_token: string;
+  expires_at: number;
+  idle_expires_at?: number;
+  reconnect_grace_minutes?: number;
+}
+
+export interface Target {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  environment: string;
+  enabled: boolean;
+  jump_account_id?: string;
+}
+
+export interface Account {
+  id: string;
+  target_id: string;
+  ssh_username: string;
+  auth_type: AuthType;
+  enabled: boolean;
+  sharing_enabled: boolean;
+  recording_enabled: boolean;
+}
+
+export interface Destination {
+  target: Target;
+  account: Account;
+  jump_account?: Account;
+  jump_target?: Target;
+}
+
+export interface Session {
+  id: string;
+  owner_user_id: string;
+  target_account_id: string;
+  host: string;
+  port: number;
+  user: string;
+  state: string;
+  created_at: string;
+  expires_at: string;
+  viewer_count: number;
+  ws_count: number;
+  recording_enabled: boolean;
+}
+
+export interface Grant {
+  user_id: string;
+  target_account_id: string;
+  can_connect: boolean;
+  can_view_shared: boolean;
+}
+
+export interface Share {
+  id: string;
+  session_id: string;
+  recipient_user_ids: string[];
+  expires_at: number;
+}
+
+export interface Preferences {
+  theme: string;
+  font_size: number;
+  favorites: string[];
+}
+
+export interface Log {
+  id: string;
+  owner_user_id?: string;
+  host: string;
+  port: number;
+  user: string;
+  connected_at: number;
+  disconnected_at?: number;
+  error?: string;
+  termination_reason?: string;
+  has_recording: boolean;
+}
+
+export interface SharedSession {
+  session: Session;
+  share: Share;
+  creator_name: string;
+}
+
+export interface Audit {
+  id: number;
+  actor_user_id: string;
+  action: string;
+  resource_id: string;
+  reason: string;
+  created_at: number;
+}
+
+export interface Policy {
+  revision: number;
+  reconnect_grace_minutes: number;
+  ssh_idle_minutes: number;
+  login_absolute_hours: number;
+  login_idle_minutes: number;
+  share_ttl_minutes: number;
+  recording_enabled: boolean;
+  recording_retention_days: number;
+  log_retention_days: number;
+  audit_retention_days: number;
+  recording_max_bytes: number;
+}
+
+export interface HealthStatus {
+  status: string;
+  active_sessions: number;
+  storage: string;
+  recording_enabled: boolean;
 }

@@ -72,6 +72,7 @@ export function TerminalPool({
             shareToken={tab.shareToken}
             shareCreator={tab.shareCreator}
             shareExpiresAt={tab.shareExpiresAt}
+            viewerCount={tab.viewerCount}
             active={visible && tab.id === activeTabId}
             recording={tab.recording}
             environment={tab.environment}

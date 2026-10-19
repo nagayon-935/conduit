@@ -46,6 +46,17 @@ func (c *SafeConn) WriteWithDeadline(deadline time.Time, messageType int, data [
 	})
 }
 
+// WriteClose sends a WebSocket close control frame serialized under the write lock.
+func (c *SafeConn) WriteClose(code int, text string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Conn.WriteControl(
+		websocket.CloseMessage,
+		websocket.FormatCloseMessage(code, text),
+		time.Now().Add(wsWriteTimeout),
+	)
+}
+
 func (c *SafeConn) withWriteDeadline(deadline time.Time, write func() error) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -104,6 +104,7 @@ export function useSplitLayout(
   const dragBounds = useRef<DOMRect | null>(null);
   const isDraggingVRef = useRef(false);
   const isDraggingHRef = useRef(false);
+  const [isDragging, setIsDragging] = useState(false);
 
   // Keep latest tab data available to the (stable) keyboard handler.
   const dataRef = useRef({ orderedTabIds, activeTabId });
@@ -189,12 +190,14 @@ export function useSplitLayout(
     dragBounds.current =
       e.currentTarget.parentElement?.getBoundingClientRect() ?? null;
     isDraggingVRef.current = true;
+    setIsDragging(true);
   }, []);
   const onDividerHMouseDown = useCallback((e: ReactMouseEvent) => {
     e.preventDefault();
     dragBounds.current =
       e.currentTarget.parentElement?.getBoundingClientRect() ?? null;
     isDraggingHRef.current = true;
+    setIsDragging(true);
   }, []);
 
   // ── Alt+1/2/3/4 layout shortcuts ─────────────────────────────────────────
@@ -222,6 +225,7 @@ export function useSplitLayout(
 
   // ── Divider dragging ─────────────────────────────────────────────────────
   useEffect(() => {
+    if (!isDragging) return;
     function onMouseMove(e: MouseEvent) {
       const bounds = dragBounds.current;
       if (!bounds || !bounds.width || !bounds.height) return;
@@ -241,6 +245,7 @@ export function useSplitLayout(
     function onMouseUp() {
       isDraggingVRef.current = false;
       isDraggingHRef.current = false;
+      setIsDragging(false);
     }
     window.addEventListener("mousemove", onMouseMove);
     window.addEventListener("mouseup", onMouseUp);
@@ -248,7 +253,7 @@ export function useSplitLayout(
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", onMouseUp);
     };
-  }, []);
+  }, [isDragging]);
 
   return {
     showTab,

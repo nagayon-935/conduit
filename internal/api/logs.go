@@ -2,11 +2,8 @@ package api
 
 import (
 	"database/sql"
-	"encoding/json"
 	"net/http"
 	"strconv"
-
-	"github.com/nagayon-935/conduit/internal/control"
 )
 
 func (h *Handler) appLogs(w http.ResponseWriter, r *http.Request) {
@@ -56,21 +53,10 @@ func (h *Handler) adminHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) adminShares(w http.ResponseWriter, r *http.Request) {
-	raw, e := h.control.Objects("share", "")
+	out, e := h.activeShares("")
 	if e != nil {
 		unavailable(w, e)
 		return
-	}
-	out := []control.Share{}
-	for _, b := range raw {
-		var s control.Share
-		if e = json.Unmarshal(b, &s); e != nil {
-			unavailable(w, e)
-			return
-		}
-		if h.shareActive(s.ID) {
-			out = append(out, s)
-		}
 	}
 	writeJSON(w, 200, out)
 }

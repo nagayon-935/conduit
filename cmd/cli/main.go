@@ -238,6 +238,12 @@ func parseTarget(s string, defaultPort int) (user, host string, port int, err er
 	if host == "" {
 		return "", "", 0, errors.New("host is required")
 	}
+	if strings.ContainsAny(user, " \t\r\n\x00") || strings.HasPrefix(user, "-") {
+		return "", "", 0, fmt.Errorf("invalid user %q", user)
+	}
+	if strings.ContainsAny(host, " \t\r\n\x00") || strings.HasPrefix(host, "-") {
+		return "", "", 0, fmt.Errorf("invalid host %q", host)
+	}
 
 	return user, host, port, nil
 }
