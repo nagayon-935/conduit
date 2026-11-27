@@ -127,9 +127,13 @@ func (h *Handler) adminAccount(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) saveAccount(w http.ResponseWriter, r *http.Request, a control.Account) {
-	if a.Username == "" || len(a.Username) > 128 || strings.ContainsAny(a.Username, "\r\n\x00") || (a.AuthType != "vault" && a.AuthType != "password" && a.AuthType != "pubkey") {
-		invalid(w, errors.New("SSH username and auth_type (vault/password/pubkey) are required"))
+	if a.Username == "" || len(a.Username) > 128 || strings.ContainsAny(a.Username, "\r\n\x00") || (a.AuthType != "vault" && a.AuthType != "pubkey") {
+		invalid(w, errors.New("SSH username and auth_type (vault/pubkey) are required"))
 		return
+	}
+	if a.AuthType == "pubkey" {
+		a.Sharing = false
+		a.Recording = false
 	}
 	if !h.beginChange(w, r) {
 		return
@@ -149,6 +153,26 @@ func (h *Handler) saveAccount(w http.ResponseWriter, r *http.Request, a control.
 		if existing.ID != a.ID && existing.Username == a.Username {
 			apiError(w, 409, "この接続先の SSH アカウントは登録済みです", "ACCOUNT_EXISTS")
 			return
+		}
+	}
+	if a.AuthType == "pubkey" {
+		grants, e := h.control.Objects("grant", "")
+		if e != nil {
+			unavailable(w, e)
+			return
+		}
+		for _, b := range grants {
+			var g control.Grant
+			if e = json.Unmarshal(b, &g); e != nil {
+				unavailable(w, e)
+				return
+			}
+			if g.AccountID == a.ID {
+				if e = h.control.Delete(who(r).User.ID, "grant", g.UserID+":"+g.AccountID, "pubkey_jump_only"); e != nil {
+					unavailable(w, e)
+					return
+				}
+			}
 		}
 	}
 	if e := h.control.Save(who(r).User.ID, "account", a.ID, a.TargetID, a); e != nil {
@@ -208,7 +232,7 @@ func (h *Handler) appTargets(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) jump(t control.Target) (control.Account, control.Target, error) {
 	var a control.Account
 	var jt control.Target
-	if e := h.control.Get("account", t.JumpAccountID, &a); e != nil || !a.Enabled {
+	if e := h.control.Get("account", t.JumpAccountID, &a); e != nil || !a.Enabled || (a.AuthType != "vault" && a.AuthType != "pubkey") {
 		return a, jt, errors.New("jump account unavailable")
 	}
 	if e := h.control.Get("target", a.TargetID, &jt); e != nil || !jt.Enabled || jt.JumpAccountID != "" || jt.ID == t.ID {

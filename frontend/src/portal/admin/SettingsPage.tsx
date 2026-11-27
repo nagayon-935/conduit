@@ -25,7 +25,7 @@ const policyLabels = {
 export function SettingsPage() {
   const list = useData<Policy>("/api/admin/settings", {
     revision: 1,
-    reconnect_grace_minutes: 15,
+    reconnect_grace_minutes: 5,
     ssh_idle_minutes: 30,
     login_absolute_hours: 8,
     login_idle_minutes: 60,

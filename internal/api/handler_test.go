@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,13 +20,40 @@ import (
 	"github.com/nagayon-935/conduit/internal/control"
 	"github.com/nagayon-935/conduit/internal/session"
 	"github.com/nagayon-935/conduit/internal/sshconn"
+	"github.com/nagayon-935/conduit/internal/vault"
 	"golang.org/x/crypto/ssh"
 )
 
 type testVault struct{}
 
-func (testVault) SignPublicKey(context.Context, string, string) (string, error) {
+func (testVault) SignPublicKey(context.Context, string, string, vault.SignOptions) (string, error) {
 	return "certificate", nil
+}
+
+type vaultSignCall struct {
+	PublicKey string
+	Principal string
+	Opts      vault.SignOptions
+}
+
+type recordingVault struct {
+	mu    sync.Mutex
+	calls []vaultSignCall
+}
+
+func (v *recordingVault) SignPublicKey(_ context.Context, publicKey, principal string, opts vault.SignOptions) (string, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.calls = append(v.calls, vaultSignCall{PublicKey: publicKey, Principal: principal, Opts: opts})
+	return "certificate", nil
+}
+
+func (v *recordingVault) Calls() []vaultSignCall {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	out := make([]vaultSignCall, len(v.calls))
+	copy(out, v.calls)
+	return out
 }
 
 type testDialer struct {
@@ -43,6 +71,7 @@ type authClient struct {
 type fixture struct {
 	H                 *Handler
 	Store             *control.Store
+	Vault             *recordingVault
 	Routes            http.Handler
 	Admin, Alice, Bob authClient
 	Target            control.Target
@@ -56,8 +85,8 @@ func newFixture(t *testing.T) *fixture {
 	if e != nil {
 		t.Fatal(e)
 	}
-	cfg := &config.Config{DevHTTP: true, PublicURL: "http://conduit.test", AllowedCIDRs: []string{"127.0.0.0/8"}, GracePeriod: 15 * time.Minute, SessionGCInterval: time.Minute, RecordingDir: filepath.Join(t.TempDir(), "recordings")}
-	f := &fixture{Store: store, T: t}
+	cfg := &config.Config{DevHTTP: true, PublicURL: "http://conduit.test", AllowedCIDRs: []string{"127.0.0.0/8"}, GracePeriod: 5 * time.Minute, SessionGCInterval: time.Minute, RecordingDir: filepath.Join(t.TempDir(), "recordings")}
+	f := &fixture{Store: store, Vault: &recordingVault{}, T: t}
 	hash, e := control.HashPassword("test-password-123")
 	if e != nil {
 		t.Fatal(e)
@@ -81,7 +110,7 @@ func newFixture(t *testing.T) *fixture {
 	f.Alice = create("alice", "user")
 	f.Bob = create("bob", "user")
 	f.Target = control.Target{ID: "target", Name: "Lab", Host: "127.0.0.1", Port: 22, Enabled: true}
-	f.Account = control.Account{ID: "account", TargetID: f.Target.ID, Username: "ubuntu", AuthType: "password", Enabled: true, Sharing: true, Recording: true}
+	f.Account = control.Account{ID: "account", TargetID: f.Target.ID, Username: "ubuntu", AuthType: "vault", Enabled: true, Sharing: true, Recording: true}
 	for _, v := range []struct {
 		Kind, ID, Parent string
 		V                any
@@ -95,7 +124,7 @@ func newFixture(t *testing.T) *fixture {
 		t.Cleanup(func() { reader.Close(); writer.Close() })
 		return nil, nil, writer, reader, nil
 	}}
-	f.H = NewHandler(cfg, session.NewManager(cfg), testVault{}, dialer, store)
+	f.H = NewHandler(cfg, session.NewManager(cfg), f.Vault, dialer, store)
 	f.Routes = f.H.Routes()
 	t.Cleanup(func() { f.H.Close(); store.Close() })
 	return f
@@ -131,7 +160,7 @@ func value[T any](t *testing.T, w *httptest.ResponseRecorder) T {
 	return v
 }
 func (f *fixture) connect(client *authClient) session.SessionInfo {
-	w := f.request(client, "POST", "/api/app/sessions", map[string]any{"target_account_id": "account", "credentials": map[string]string{"password": "ssh-password"}})
+	w := f.request(client, "POST", "/api/app/sessions", map[string]any{"target_account_id": "account"})
 	expectStatus(f.T, w, 201)
 	return value[session.SessionInfo](f.T, w)
 }
@@ -246,8 +275,8 @@ func TestOwnerIsolationAndRegisteredEndpoints(t *testing.T) {
 	expectStatus(t, f.request(&f.Bob, "GET", "/api/app/sessions/"+alice.ID, nil), 404)
 	expectStatus(t, f.request(&f.Admin, "POST", "/api/app/sessions/"+alice.ID+"/ws-ticket", map[string]any{}), 404)
 	expectStatus(t, f.request(&f.Bob, "DELETE", "/api/app/sessions/"+alice.ID, map[string]any{}), 404)
-	expectStatus(t, f.request(&f.Admin, "POST", "/api/app/sessions", map[string]any{"target_account_id": "account", "credentials": map[string]string{"password": "pw"}}), 404)
-	expectStatus(t, f.request(&f.Alice, "POST", "/api/app/sessions", map[string]any{"target_account_id": "account", "host": "evil", "credentials": map[string]string{"password": "pw"}}), 400)
+	expectStatus(t, f.request(&f.Admin, "POST", "/api/app/sessions", map[string]any{"target_account_id": "account"}), 404)
+	expectStatus(t, f.request(&f.Alice, "POST", "/api/app/sessions", map[string]any{"target_account_id": "account", "host": "evil"}), 400)
 	list := value[[]session.SessionInfo](t, f.request(&f.Alice, "GET", "/api/app/sessions", nil))
 	if len(list) != 1 || list[0].ID != alice.ID {
 		t.Fatalf("sessions leaked: %v", list)
@@ -308,7 +337,7 @@ func TestRevokeCancelsPendingDialAndPreventsRegistration(t *testing.T) {
 	}}
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		done <- f.request(&f.Alice, "POST", "/api/app/sessions", map[string]any{"target_account_id": "account", "credentials": map[string]string{"password": "pw"}})
+		done <- f.request(&f.Alice, "POST", "/api/app/sessions", map[string]any{"target_account_id": "account"})
 	}()
 	select {
 	case <-started:
@@ -425,7 +454,7 @@ func TestDialFailuresPersistOwnedLog(t *testing.T) {
 	f.H.dialer = testDialer{func(context.Context, sshconn.ConnectRequest) (*ssh.Client, *ssh.Session, io.WriteCloser, io.Reader, error) {
 		return nil, nil, nil, nil, errors.New("unable to authenticate private secret")
 	}}
-	w := f.request(&f.Alice, "POST", "/api/app/sessions", map[string]any{"target_account_id": "account", "credentials": map[string]string{"password": "pw"}})
+	w := f.request(&f.Alice, "POST", "/api/app/sessions", map[string]any{"target_account_id": "account"})
 	expectStatus(t, w, 502)
 	if strings.Contains(w.Body.String(), "private secret") {
 		t.Fatal("dial detail leaked")
@@ -439,7 +468,7 @@ func TestDialFailuresPersistOwnedLog(t *testing.T) {
 func TestRegisteredJumpPermitsTransitWithoutDirectGrant(t *testing.T) {
 	f := newFixture(t)
 	jt := control.Target{ID: "jump-target", Name: "Jump", Host: "127.0.0.1", Port: 2222, Enabled: true}
-	ja := control.Account{ID: "jump-account", TargetID: jt.ID, Username: "jump-user", AuthType: "password", Enabled: true}
+	ja := control.Account{ID: "jump-account", TargetID: jt.ID, Username: "jump-user", AuthType: "pubkey", Enabled: true}
 	if e := f.Store.Save("admin", "target", jt.ID, "", jt); e != nil {
 		t.Fatal(e)
 	}
@@ -451,6 +480,10 @@ func TestRegisteredJumpPermitsTransitWithoutDirectGrant(t *testing.T) {
 	if e := f.Store.Save("admin", "target", target.ID, "", target); e != nil {
 		t.Fatal(e)
 	}
+	jumpPriv, _, err := sshconn.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
 	var captured sshconn.ConnectRequest
 	f.H.dialer = testDialer{func(_ context.Context, r sshconn.ConnectRequest) (*ssh.Client, *ssh.Session, io.WriteCloser, io.Reader, error) {
 		captured = r
@@ -458,11 +491,12 @@ func TestRegisteredJumpPermitsTransitWithoutDirectGrant(t *testing.T) {
 		t.Cleanup(func() { reader.Close(); writer.Close() })
 		return nil, nil, writer, reader, nil
 	}}
-	w := f.request(&f.Alice, "POST", "/api/app/sessions", map[string]any{"target_account_id": f.Account.ID, "credentials": map[string]string{"password": "target-password"}, "jump_credentials": map[string]string{"password": "jump-password"}})
+	w := f.request(&f.Alice, "POST", "/api/app/sessions", map[string]any{"target_account_id": f.Account.ID, "jump_credentials": map[string]string{"private_key": string(jumpPriv)}})
 	expectStatus(t, w, 201)
-	if captured.JumpUser != "jump-user" || captured.JumpHost != "127.0.0.1" || captured.JumpDialIP != "127.0.0.1" {
+	if captured.JumpUser != "jump-user" || captured.JumpHost != "127.0.0.1" || captured.JumpDialIP != "127.0.0.1" || captured.JumpAuthType != "pubkey" {
 		t.Fatalf("jump not pinned: %+v", captured)
 	}
-	expectStatus(t, f.request(&f.Alice, "POST", "/api/app/sessions", map[string]any{"target_account_id": ja.ID, "credentials": map[string]string{"password": "jump-password"}}), 404)
+	expectStatus(t, f.request(&f.Alice, "POST", "/api/app/sessions", map[string]any{"target_account_id": ja.ID}), 404)
+	expectStatus(t, f.request(&f.Admin, "PUT", "/api/admin/users/alice/access-grants/"+ja.ID, map[string]any{"can_connect": true}), 400)
 	expectStatus(t, f.request(&f.Admin, "PATCH", "/api/admin/targets/"+jt.ID, map[string]any{"jump_account_id": f.Account.ID}), 400)
 }

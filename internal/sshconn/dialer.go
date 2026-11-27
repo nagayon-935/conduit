@@ -33,24 +33,17 @@ type ConnectRequest struct {
 	Host       string
 	Port       int
 	User       string
-	AuthType   string // "vault" | "password" | "pubkey"
-	// vault
+	// vault (target always uses Vault certificate authentication)
 	PrivateKey  []byte // PEM-encoded ED25519 private key
 	Certificate []byte // Vault-issued SSH certificate (OpenSSH format string as bytes)
-	// password
-	Password string
-	// pubkey (user-provided)
-	UserPrivateKey           []byte
-	UserPrivateKeyPassphrase []byte // only used if UserPrivateKey is encrypted
 
 	// ProxyJump (optional — zero JumpHost means no jump)
 	JumpHost                     string
 	JumpPort                     int
 	JumpUser                     string
-	JumpAuthType                 string // "vault" | "password" | "pubkey"
+	JumpAuthType                 string // "vault" | "pubkey"
 	JumpPrivateKey               []byte
 	JumpCertificate              []byte
-	JumpPassword                 string
 	JumpUserPrivateKey           []byte
 	JumpUserPrivateKeyPassphrase []byte // only used if JumpUserPrivateKey is encrypted
 }
@@ -59,11 +52,9 @@ type ConnectRequest struct {
 func (r *ConnectRequest) ClearSecrets() {
 	clearSlice(r.PrivateKey)
 	clearSlice(r.Certificate)
-	clearSlice(r.UserPrivateKey)
 	clearSlice(r.JumpPrivateKey)
 	clearSlice(r.JumpCertificate)
 	clearSlice(r.JumpUserPrivateKey)
-	clearSlice(r.UserPrivateKeyPassphrase)
 	clearSlice(r.JumpUserPrivateKeyPassphrase)
 }
 
@@ -118,11 +109,15 @@ func (c *connWithCloser) Close() error {
 	return errors.Join(c.Conn.Close(), c.extra.Close())
 }
 
-// buildAuthMethods returns the appropriate ssh.AuthMethod slice for the given auth parameters.
-func buildAuthMethods(authType, password string, privateKey, certificate, userPrivateKey, passphrase []byte) ([]ssh.AuthMethod, error) {
+// buildJumpAuthMethods returns the appropriate ssh.AuthMethod slice for a ProxyJump host.
+func buildJumpAuthMethods(authType string, privateKey, certificate, userPrivateKey, passphrase []byte) ([]ssh.AuthMethod, error) {
 	switch authType {
-	case "password":
-		return []ssh.AuthMethod{ssh.Password(password)}, nil
+	case "vault", "":
+		signer, err := buildCertSigner(privateKey, certificate)
+		if err != nil {
+			return nil, err
+		}
+		return []ssh.AuthMethod{ssh.PublicKeys(signer)}, nil
 	case "pubkey":
 		signer, err := ssh.ParsePrivateKey(userPrivateKey)
 		if err != nil {
@@ -138,12 +133,8 @@ func buildAuthMethods(authType, password string, privateKey, certificate, userPr
 			}
 		}
 		return []ssh.AuthMethod{ssh.PublicKeys(signer)}, nil
-	default: // "vault" or ""
-		signer, err := buildCertSigner(privateKey, certificate)
-		if err != nil {
-			return nil, err
-		}
-		return []ssh.AuthMethod{ssh.PublicKeys(signer)}, nil
+	default:
+		return nil, fmt.Errorf("unsupported jump auth type %q", authType)
 	}
 }
 
@@ -164,10 +155,11 @@ func (d *Dialer) Dial(ctx context.Context, req ConnectRequest) (client *ssh.Clie
 		return nil, nil, nil, nil, err
 	}
 
-	authMethods, err := buildAuthMethods(req.AuthType, req.Password, req.PrivateKey, req.Certificate, req.UserPrivateKey, req.UserPrivateKeyPassphrase)
+	targetSigner, err := buildCertSigner(req.PrivateKey, req.Certificate)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("sshconn: build auth methods: %w", err)
 	}
+	authMethods := []ssh.AuthMethod{ssh.PublicKeys(targetSigner)}
 
 	targetAddr := net.JoinHostPort(req.Host, fmt.Sprintf("%d", req.Port))
 
@@ -180,8 +172,8 @@ func (d *Dialer) Dial(ctx context.Context, req ConnectRequest) (client *ssh.Clie
 
 	if req.JumpHost != "" {
 		// ── ProxyJump path ──────────────────────────────────────────────
-		jumpAuthMethods, err := buildAuthMethods(
-			req.JumpAuthType, req.JumpPassword,
+		jumpAuthMethods, err := buildJumpAuthMethods(
+			req.JumpAuthType,
 			req.JumpPrivateKey, req.JumpCertificate, req.JumpUserPrivateKey, req.JumpUserPrivateKeyPassphrase,
 		)
 		if err != nil {

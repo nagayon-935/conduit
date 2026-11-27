@@ -6,7 +6,6 @@ import { Login, Password } from "./portal/AuthForms";
 import { Workspace } from "./portal/Workspace";
 import { Logs } from "./portal/Logs";
 import { Dialog, ErrorMessage, Toggle } from "./portal/common";
-import { TerminalPreferencesProvider } from "./portal/TerminalPreferences";
 import "./App.css";
 import "./portal/Portal.css";
 
@@ -36,9 +35,7 @@ function Shell({
   const page =
     path === "/account/password"
       ? "password"
-      : ((
-          { history: "logs", settings: "preferences" } as Record<string, string>
-        )[rawPage] ?? rawPage);
+      : (({ history: "logs" } as Record<string, string>)[rawPage] ?? rawPage);
   const [logout, setLogout] = useState(false);
   const [terminate, setTerminate] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -58,7 +55,6 @@ function Shell({
     workspace: "端末",
     sessions: "自分のセッション",
     logs: "接続履歴",
-    preferences: "表示設定",
     password: "パスワード",
   };
   return (
@@ -119,7 +115,7 @@ function Shell({
           {identity.user.must_change_password ? (
             <Password forced onSaved={onPassword} />
           ) : (
-            <TerminalPreferencesProvider>
+            <>
               {identity.user.role === "admin" && page === "home" && (
                 <div className="portal-card">
                   <h2>管理者のセットアップ</h2>
@@ -155,7 +151,7 @@ function Shell({
                     </button>
                   </section>
                 ))}
-            </TerminalPreferencesProvider>
+            </>
           )}
         </main>
       </div>
@@ -163,7 +159,7 @@ function Shell({
         <Dialog title="ログアウト" onClose={() => setLogout(false)}>
           <p>
             このログインの共有リンクと端末接続を閉じます。SSH セッションは最大{" "}
-            {identity.reconnect_grace_minutes ?? 15} 分間保持されます。
+            {identity.reconnect_grace_minutes ?? 5} 分間保持されます。
           </p>
           <Toggle
             label="自分の SSH セッションをすべて終了する"

@@ -19,10 +19,10 @@ import (
 	"github.com/nagayon-935/conduit/internal/recording"
 	"github.com/nagayon-935/conduit/internal/session"
 	"github.com/nagayon-935/conduit/internal/sshconn"
+	"github.com/nagayon-935/conduit/internal/vault"
 )
 
-type credentials struct {
-	Password   string `json:"password,omitempty"`
+type jumpCredentials struct {
 	Key        string `json:"private_key,omitempty"`
 	Passphrase string `json:"passphrase,omitempty"`
 }
@@ -37,7 +37,7 @@ func classifyDialError(err error) string {
 	case errors.Is(err, x509.IncorrectPasswordError):
 		return "Incorrect passphrase for the private key."
 	case strings.Contains(err.Error(), "unable to authenticate"):
-		return "Authentication failed. Check your username, password, or key."
+		return "Authentication failed. Check your username or key."
 	case strings.Contains(err.Error(), "connection refused"):
 		return "Connection refused."
 	case errors.Is(err, context.DeadlineExceeded), strings.Contains(err.Error(), "i/o timeout"):
@@ -72,45 +72,20 @@ func (h *Handler) pin(ctx context.Context, host string) (string, error) {
 	return "", errors.New("接続先のアドレスは SSH_ALLOWED_CIDRS に含まれていません")
 }
 
-func (h *Handler) buildAuth(ctx context.Context, a control.Account, c credentials) (sshconn.ConnectRequest, error) {
-	req := sshconn.ConnectRequest{User: a.Username, AuthType: a.AuthType}
-	switch a.AuthType {
-	case "password":
-		if c.Key != "" || c.Passphrase != "" {
-			return req, errors.New("credentials do not match password auth")
-		}
-		if c.Password == "" {
-			return req, errors.New("SSH パスワードを入力してください")
-		}
-		req.Password = c.Password
-	case "pubkey":
-		if c.Password != "" {
-			return req, errors.New("credentials do not match public-key auth")
-		}
-		if c.Key == "" {
-			return req, errors.New("SSH 秘密鍵を指定してください")
-		}
-		req.UserPrivateKey = []byte(c.Key)
-		req.UserPrivateKeyPassphrase = []byte(c.Passphrase)
-	case "vault":
-		if c.Password != "" || c.Key != "" || c.Passphrase != "" {
-			return req, errors.New("Vault auth does not accept SSH credentials")
-		}
-		priv, pub, e := sshconn.GenerateKeyPair()
-		if e != nil {
-			return req, e
-		}
-		cert, e := h.vault.SignPublicKey(ctx, pub, a.Username)
-		if e != nil {
-			clear(priv)
-			return req, errors.New("Vault certificate signing failed")
-		}
-		req.PrivateKey = priv
-		req.Certificate = []byte(cert)
-	default:
-		return req, errors.New("invalid auth type")
+func (h *Handler) buildVaultAuth(ctx context.Context, username, userLogin string) ([]byte, []byte, error) {
+	priv, pub, e := sshconn.GenerateKeyPair()
+	if e != nil {
+		return nil, nil, e
 	}
-	return req, nil
+	cert, e := h.vault.SignPublicKey(ctx, pub, username, vault.SignOptions{
+		KeyID: "conduit:" + userLogin + ":web",
+		TTL:   "5m",
+	})
+	if e != nil {
+		clear(priv)
+		return nil, nil, errors.New("Vault certificate signing failed")
+	}
+	return priv, []byte(cert), nil
 }
 
 type connectPlan struct {
@@ -120,7 +95,7 @@ type connectPlan struct {
 	jumpTarget  control.Target
 }
 
-func (h *Handler) authorizeConnectLocked(w http.ResponseWriter, uid, accountID string, jumpCreds credentials) (connectPlan, bool) {
+func (h *Handler) authorizeConnectLocked(w http.ResponseWriter, uid, accountID string, jumpCreds jumpCredentials) (connectPlan, bool) {
 	var plan connectPlan
 	a, t, e := h.account(uid, accountID, false)
 	if e != nil {
@@ -135,7 +110,15 @@ func (h *Handler) authorizeConnectLocked(w http.ResponseWriter, uid, accountID s
 			return plan, false
 		}
 		plan.jumpAccount, plan.jumpTarget = ja, jt
-	} else if jumpCreds.Password != "" || jumpCreds.Key != "" || jumpCreds.Passphrase != "" {
+		if ja.AuthType == "pubkey" && jumpCreds.Key == "" {
+			invalid(w, errors.New("踏み台の SSH 秘密鍵を指定してください"))
+			return plan, false
+		}
+		if ja.AuthType != "pubkey" && (jumpCreds.Key != "" || jumpCreds.Passphrase != "") {
+			invalid(w, errors.New("Vault 認証の踏み台には SSH 秘密鍵を指定できません"))
+			return plan, false
+		}
+	} else if jumpCreds.Key != "" || jumpCreds.Passphrase != "" {
 		invalid(w, errors.New("no jump is configured"))
 		return plan, false
 	}
@@ -153,7 +136,7 @@ func (h *Handler) authorizeConnectLocked(w http.ResponseWriter, uid, accountID s
 	return plan, true
 }
 
-func (h *Handler) prepareDialRequest(ctx context.Context, w http.ResponseWriter, plan connectPlan, creds, jumpCreds credentials) (sshconn.ConnectRequest, bool) {
+func (h *Handler) prepareDialRequest(ctx context.Context, w http.ResponseWriter, userLogin string, plan connectPlan, jumpCreds jumpCredentials) (sshconn.ConnectRequest, bool) {
 	// All endpoint values come from registration. The checked IP is passed to the
 	// transport directly; SSH host-key verification still uses the original host.
 	ip, e := h.pin(ctx, plan.target.Host)
@@ -161,13 +144,19 @@ func (h *Handler) prepareDialRequest(ctx context.Context, w http.ResponseWriter,
 		invalid(w, e)
 		return sshconn.ConnectRequest{}, false
 	}
-	dialReq, e := h.buildAuth(ctx, plan.account, creds)
+	priv, cert, e := h.buildVaultAuth(ctx, plan.account.Username, userLogin)
 	if e != nil {
-		dialReq.ClearSecrets()
 		apiError(w, 502, e.Error(), "AUTH_SETUP_ERROR")
 		return sshconn.ConnectRequest{}, false
 	}
-	dialReq.Host, dialReq.Port, dialReq.DialIP = plan.target.Host, plan.target.Port, ip
+	dialReq := sshconn.ConnectRequest{
+		User:        plan.account.Username,
+		PrivateKey:  priv,
+		Certificate: cert,
+		Host:        plan.target.Host,
+		Port:        plan.target.Port,
+		DialIP:      ip,
+	}
 	if plan.target.JumpAccountID != "" {
 		jip, e := h.pin(ctx, plan.jumpTarget.Host)
 		if e != nil {
@@ -175,18 +164,30 @@ func (h *Handler) prepareDialRequest(ctx context.Context, w http.ResponseWriter,
 			invalid(w, e)
 			return sshconn.ConnectRequest{}, false
 		}
-		jump, e := h.buildAuth(ctx, plan.jumpAccount, jumpCreds)
-		if e != nil {
-			jump.ClearSecrets()
-			dialReq.ClearSecrets()
-			apiError(w, 502, e.Error(), "AUTH_SETUP_ERROR")
-			return sshconn.ConnectRequest{}, false
-		}
 		dialReq.JumpHost, dialReq.JumpPort, dialReq.JumpDialIP = plan.jumpTarget.Host, plan.jumpTarget.Port, jip
 		dialReq.JumpUser, dialReq.JumpAuthType = plan.jumpAccount.Username, plan.jumpAccount.AuthType
-		dialReq.JumpPassword = jump.Password
-		dialReq.JumpPrivateKey, dialReq.JumpCertificate = jump.PrivateKey, jump.Certificate
-		dialReq.JumpUserPrivateKey, dialReq.JumpUserPrivateKeyPassphrase = jump.UserPrivateKey, jump.UserPrivateKeyPassphrase
+		switch plan.jumpAccount.AuthType {
+		case "pubkey":
+			if jumpCreds.Key == "" {
+				dialReq.ClearSecrets()
+				apiError(w, 502, "SSH 秘密鍵を指定してください", "AUTH_SETUP_ERROR")
+				return sshconn.ConnectRequest{}, false
+			}
+			dialReq.JumpUserPrivateKey = []byte(jumpCreds.Key)
+			dialReq.JumpUserPrivateKeyPassphrase = []byte(jumpCreds.Passphrase)
+		case "vault", "":
+			jpriv, jcert, e := h.buildVaultAuth(ctx, plan.jumpAccount.Username, userLogin)
+			if e != nil {
+				dialReq.ClearSecrets()
+				apiError(w, 502, e.Error(), "AUTH_SETUP_ERROR")
+				return sshconn.ConnectRequest{}, false
+			}
+			dialReq.JumpPrivateKey, dialReq.JumpCertificate = jpriv, jcert
+		default:
+			dialReq.ClearSecrets()
+			apiError(w, 502, "invalid jump auth type", "AUTH_SETUP_ERROR")
+			return sshconn.ConnectRequest{}, false
+		}
 	}
 	return dialReq, true
 }
@@ -212,9 +213,8 @@ func (h *Handler) verifyPlanUnchangedLocked(w http.ResponseWriter, ctx context.C
 func (h *Handler) connectRegistered(w http.ResponseWriter, r *http.Request) {
 	i := who(r)
 	var req struct {
-		AccountID       string      `json:"target_account_id"`
-		Credentials     credentials `json:"credentials"`
-		JumpCredentials credentials `json:"jump_credentials"`
+		AccountID       string          `json:"target_account_id"`
+		JumpCredentials jumpCredentials `json:"jump_credentials"`
 	}
 	if !decode(w, r, &req) {
 		return
@@ -234,7 +234,7 @@ func (h *Handler) connectRegistered(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	defer func() { h.access.Lock(); delete(h.pending, id); h.access.Unlock() }()
 
-	dialReq, ok := h.prepareDialRequest(ctx, w, plan, req.Credentials, req.JumpCredentials)
+	dialReq, ok := h.prepareDialRequest(ctx, w, i.User.Login, plan, req.JumpCredentials)
 	if !ok {
 		return
 	}

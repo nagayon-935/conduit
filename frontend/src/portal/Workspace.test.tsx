@@ -7,14 +7,14 @@ vi.mock("../api/fetch", () => ({ apiFetch: vi.fn(), mutate: vi.fn() }));
 vi.mock("../components/TerminalPool", () => ({
   TerminalPool: ({
     tabs,
-    paneTabIds,
+    activeTabId,
   }: {
     tabs: SessionTab[];
-    paneTabIds: (string | null)[];
+    activeTabId: string | null;
   }) => (
     <div data-testid="restored">
       <span data-testid="tab-order">{tabs.map((t) => t.id).join(",")}</span>
-      <span data-testid="panes">{paneTabIds.join(",")}</span>
+      <span data-testid="active-tab">{activeTabId ?? ""}</span>
     </div>
   ),
 }));
@@ -53,10 +53,10 @@ beforeEach(() => {
         share: { expires_at: 4000000000 },
         creator_name: "Alice",
       };
-    return { theme: "tokyo-night", font_size: 14, favorites: [] };
+    throw new Error(`unexpected apiFetch: ${path}`);
   });
 });
-it("restores every authorized saved tab, order and panes using server ownership and expiry", async () => {
+it("restores every authorized saved tab, order and active tab using server ownership and expiry", async () => {
   localStorage.setItem(
     "conduit:workspace:alice",
     JSON.stringify({
@@ -67,10 +67,6 @@ it("restores every authorized saved tab, order and panes using server ownership 
         { id: "ended" },
       ],
       active: "a",
-      type: "2v",
-      paneIds: ["b", "a", null, null],
-      ratioV: 0.35,
-      ratioH: 0.6,
     }),
   );
   render(<Workspace uid="alice" page="workspace" navigate={vi.fn()} />);
@@ -79,10 +75,10 @@ it("restores every authorized saved tab, order and panes using server ownership 
       "b,a,shared:link",
     ),
   );
-  expect(screen.getByTestId("panes")).toHaveTextContent("b,a,,");
-  expect(localStorage.getItem("conduit:workspace:alice")).not.toContain(
-    "ended",
-  );
+  expect(screen.getByTestId("active-tab")).toHaveTextContent("a");
+  const saved = localStorage.getItem("conduit:workspace:alice");
+  expect(saved).not.toContain("ended");
+  expect(saved).not.toContain("paneIds");
 });
 it("does not restore another login user’s workspace", async () => {
   localStorage.setItem(
@@ -90,8 +86,6 @@ it("does not restore another login user’s workspace", async () => {
     JSON.stringify({
       ids: [{ id: "a" }],
       active: "a",
-      type: "1",
-      paneIds: ["a", null, null, null],
     }),
   );
   render(<Workspace uid="bob" page="workspace" navigate={vi.fn()} />);

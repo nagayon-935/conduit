@@ -1,6 +1,5 @@
 export type {
   AuthType,
-  LayoutType,
   ApiError,
   SessionTab,
   User,
@@ -11,7 +10,6 @@ export type {
   Session,
   Grant,
   Share,
-  Preferences,
   Log,
   SharedSession,
   Audit,

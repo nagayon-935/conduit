@@ -8,6 +8,11 @@ import (
 	"github.com/nagayon-935/conduit/internal/control"
 )
 
+type userWithTempPassword struct {
+	control.User
+	TemporaryPassword string `json:"temporary_password,omitempty"`
+}
+
 func (h *Handler) adminUsers(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" {
 		v, e := h.control.Users()
@@ -27,7 +32,18 @@ func (h *Handler) adminUsers(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	hash, e := control.HashPassword(req.Password)
+	var generated string
+	pw := req.Password
+	if pw == "" {
+		var err error
+		generated, err = control.GenerateTempPassword()
+		if err != nil {
+			unavailable(w, err)
+			return
+		}
+		pw = generated
+	}
+	hash, e := control.HashPassword(pw)
 	if e != nil {
 		invalid(w, e)
 		return
@@ -41,7 +57,8 @@ func (h *Handler) adminUsers(w http.ResponseWriter, r *http.Request) {
 		invalid(w, e)
 		return
 	}
-	writeJSON(w, 201, u)
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, 201, userWithTempPassword{User: u, TemporaryPassword: generated})
 }
 
 func (h *Handler) adminUser(w http.ResponseWriter, r *http.Request) {
@@ -64,11 +81,20 @@ func (h *Handler) adminUser(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	var hash string
+	var hash, generated string
 	var e error
 	reset := strings.HasSuffix(r.URL.Path, "/reset-password")
 	if reset {
-		hash, e = control.HashPassword(req.Password)
+		pw := req.Password
+		if pw == "" {
+			generated, e = control.GenerateTempPassword()
+			if e != nil {
+				unavailable(w, e)
+				return
+			}
+			pw = generated
+		}
+		hash, e = control.HashPassword(pw)
 		if e != nil {
 			invalid(w, e)
 			return
@@ -108,5 +134,10 @@ func (h *Handler) adminUser(w http.ResponseWriter, r *http.Request) {
 		h.revokeUserLocked(id, reset || !u.Enabled)
 	}
 	h.cancelPendingLocked()
+	if reset {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, 200, userWithTempPassword{User: u, TemporaryPassword: generated})
+		return
+	}
 	writeJSON(w, 200, u)
 }

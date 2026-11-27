@@ -1,6 +1,6 @@
 # Conduit フロントエンド
 
-React + TypeScript で実装された Web SSH ターミナル UI です。
+React + TypeScript で実装された Web SSH ターミナル & 管理ポータル UI です。
 
 ## 技術スタック
 
@@ -13,36 +13,44 @@ React + TypeScript で実装された Web SSH ターミナル UI です。
 | @xterm/addon-fit | 0.11 | ウィンドウサイズ自動追従 |
 | @xterm/addon-webgl | 0.19 | WebGL レンダラー（GPU 描画） |
 | @xterm/addon-search | 0.16 | ターミナル内テキスト検索 |
+| asciinema-player | 3 | セッション録画再生 |
 
 ## ディレクトリ構成
 
 ```
 src/
-├── api/              # バックエンド REST API クライアント
-│   ├── connect.ts    # POST /api/connect
-│   ├── sessions.ts   # GET/DELETE /api/sessions
-│   └── fetch.ts      # fetch ラッパー
+├── api/
+│   └── fetch.ts              # Cookie・CSRF 対応 REST クライアント・再認証イベント通知
+├── portal/                   # ポータル画面（ログイン・ユーザー作業場・管理者画面）
+│   ├── Admin.tsx             # 管理者ページルーター
+│   ├── admin/                # UsersPage, TargetsPage, GrantsPage, SessionsPage, SharesPage, AuditLogPage, SettingsPage, HealthPage
+│   ├── AuthForms.tsx         # ログイン・強制パスワード変更フォーム
+│   ├── ConnectDialog.tsx     # pubkey 踏み台用の秘密鍵/パスフレーズ入力ダイアログ
+│   ├── DestinationsView.tsx  # 許可済み接続先検索・ワンクリック接続・最近の接続・保持中セッション
+│   ├── Logs.tsx              # 接続履歴・asciinema 録画プレイヤー
+│   ├── Sharing.tsx           # 共有リンク作成・閲覧先選択ダイアログ
+│   ├── UserSessionsView.tsx  # 自分のセッション一覧・再接続・終了
+│   ├── Workspace.tsx         # 複数タブ・共有閲覧・接続管理
+│   └── common.tsx            # 共通 UI コンポーネント
 ├── components/
-│   ├── ConnectForm.tsx       # 初期接続フォーム・プロファイル管理
-│   ├── Terminal.tsx          # ターミナル本体・ステータスバー・検索
-│   ├── TabBar.tsx            # タブバー・レイアウト切り替え
-│   ├── NewConnectionOverlay.tsx  # 追加接続オーバーレイ（+ タブ）
-│   ├── SessionList.tsx       # アクティブセッション一覧
-│   └── LogPage.tsx           # 接続履歴ログ
+│   ├── Terminal.tsx          # ターミナル本体・WebSocket 連携
+│   ├── TerminalPool.tsx      # 複数タブ分のターミナルインスタンス保持
+│   ├── TerminalStatusBar.tsx # 接続状態・再接続期限・共有ボタン・タブ閉じる
+│   ├── TabBar.tsx            # タブバー（ドラッグ並べ替え対応）
+│   └── SearchOverlay.tsx     # ターミナル内検索オーバーレイ
 ├── hooks/
-│   ├── useTerminal.ts        # xterm インスタンス・フォントサイズ・テーマ・検索
-│   ├── useWebSocket.ts       # WebSocket 接続管理・再接続
-│   ├── useProfiles.ts        # 接続プロファイル（localStorage）
-│   └── useConnectionHistory.ts  # 接続履歴（localStorage）
+│   ├── useTerminal.ts        # xterm インスタンス・フォントサイズ・検索
+│   ├── useWebSocket.ts       # WebSocket 接続管理・ワンタイムチケット取得
+│   ├── useSearchController.ts# 検索履歴・前後移動制御
+│   └── useFontSizeShortcuts.ts # Ctrl/Cmd + = / - フォントサイズショートカット
+├── themes/                   # ターミナルカラーテーマ定義
 ├── utils/
-│   ├── form.ts               # 共通フォームフィールド型・バリデーション・プロファイルマッチ
-│   ├── parseSshConfig.ts     # ~/.ssh/config パーサー
-│   ├── storage.ts            # localStorage ラッパー
-│   └── session.ts            # セッション状態の永続化
-├── themes/           # ターミナルカラーテーマ定義
-├── types/            # 共通型定義
-├── constants.ts      # アプリ定数（フォントサイズ範囲・localStorage キーなど）
-└── App.tsx           # ルートコンポーネント・タブ・レイアウト管理
+│   ├── format.ts             # 再接続期限等のフォーマット
+│   └── searchHistory.ts      # 検索履歴保持
+├── types/                    # ターミナル型定義
+├── portalTypes.ts            # ポータル・管理 API 型定義
+├── constants.ts              # アプリ定数（フォントサイズ範囲など）
+└── App.tsx                   # ルートコンポーネント・認証状態・ナビゲーション
 ```
 
 ## 開発サーバーの起動
@@ -52,48 +60,34 @@ npm install
 npm run dev   # http://localhost:5173
 ```
 
-バックエンドが `localhost:8080` で起動している必要があります。
+バックエンドが `localhost:8888` で起動している必要があります（`SERVER_PORT=8888`, `PUBLIC_URL=http://localhost:5173`, `CONDUIT_DEV_HTTP=true`）。
 Vite の開発サーバーが `/api` と `/ws` を自動的にプロキシします（`vite.config.ts` 参照）。
 
-## ビルド
+## テスト・ビルド
 
 ```bash
-npm run build   # dist/ に出力
+npm test      # vitest run
+npm run build # tsc && vite build（dist/ に出力）
 ```
 
-ビルド成果物はバックエンドが静的ファイルとして配信します。
+ビルド成果物は `docker/frontend/Dockerfile` で nginx により配信されます。
 
 ## 主な機能
 
-### 接続フォーム（ConnectForm）
-- Host / Port / User を入力して SSH 接続
-- **+ Add host** で複数ホストへの同時接続（スプリット表示）
-- **プロファイル保存・読み込み**（localStorage 永続化）
-- **Import ~/.ssh/config**：SSH config ファイルを読み込んでプロファイルを一括登録
-
-### タブバー（TabBar）
-- 接続ごとにタブを表示
-- タブをドラッグ＆ドロップで並び替え可能
-- プロファイルと一致する接続はプロファイル名をタブラベルに表示
-- レイアウトボタン：1ペイン / 左右分割 / 上下分割 / 2×2 グリッド
-
-### ターミナル（Terminal）
-- WebGL レンダラーによる高速描画（非対応環境は Canvas にフォールバック）
-- 接続切断後もセッションを保持（グレース期間）し再接続可能
-- カラーテーマ切り替え（ステータスバーのセレクタ）
-
-### キーボードショートカット
+- **接続先（DestinationsView）**: 許可された接続先を検索し、ワンクリックで接続（`pubkey` 踏み台経由時のみ `ConnectDialog` で秘密鍵・パスフレーズを入力）
+- **タブ作業場（Workspace / TabBar / TerminalPool）**: 複数ホストへの同時接続をタブで切り替え、ドラッグ＆ドロップで並べ替え可能。他画面へ移動しても裏で接続を維持し、タブを閉じた場合は再接続猶予期間（既定 5 分）内であれば再接続可能
+- **読み取り専用ライブ共有**: 許可された閲覧ユーザーを指定して共有リンク（`/app/shared/{id}`）を発行
+- **録画再生（Logs）**: 終了済み Web セッションを `asciinema-player` で再生
+- **キーボードショートカット**:
 
 | ショートカット | 機能 |
 |---------------|------|
-| `Ctrl` + `=` | フォントサイズを拡大 |
-| `Ctrl` + `-` | フォントサイズを縮小 |
+| `Ctrl` / `Cmd` + `=` | フォントサイズを拡大 |
+| `Ctrl` / `Cmd` + `-` | フォントサイズを縮小 |
 | `Ctrl` + `F` | ターミナル内検索を開く / 閉じる |
 | `Enter` | 次の検索結果へ |
 | `Shift` + `Enter` | 前の検索結果へ |
 | `Escape` | 検索を閉じる |
-
-フォントサイズは localStorage に保持され、次回起動時に引き継がれます。
 
 ## コード分割（チャンク）
 

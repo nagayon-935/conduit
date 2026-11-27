@@ -18,7 +18,7 @@ type httpDoer interface {
 
 const (
 	defaultHTTPTimeout = 15 * time.Second
-	certTTL            = "5m"
+	defaultCertTTL     = "5m"
 )
 
 func newHTTPClient(timeout time.Duration) httpDoer {
@@ -30,6 +30,7 @@ type signRequest struct {
 	PublicKey       string `json:"public_key"`
 	TTL             string `json:"ttl"`
 	ValidPrincipals string `json:"valid_principals"`
+	KeyID           string `json:"key_id,omitempty"`
 }
 
 // vaultResponse is the outer envelope returned by Vault.
@@ -44,13 +45,19 @@ type signData struct {
 }
 
 // SignPublicKey calls POST /v1/{mount}/sign/{role} and returns the signed certificate.
-func (c *Client) SignPublicKey(ctx context.Context, publicKey string, validPrincipal string) (string, error) {
+func (c *Client) SignPublicKey(ctx context.Context, publicKey string, validPrincipal string, opts SignOptions) (string, error) {
 	endpoint := fmt.Sprintf("%s/v1/%s/sign/%s", strings.TrimRight(c.addr, "/"), c.sshMount, c.sshRole)
+
+	ttl := strings.TrimSpace(opts.TTL)
+	if ttl == "" {
+		ttl = defaultCertTTL
+	}
 
 	body := signRequest{
 		PublicKey:       strings.TrimSpace(publicKey),
-		TTL:             certTTL,
+		TTL:             ttl,
 		ValidPrincipals: validPrincipal,
+		KeyID:           strings.TrimSpace(opts.KeyID),
 	}
 
 	bodyBytes, err := json.Marshal(body)

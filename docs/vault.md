@@ -1,19 +1,24 @@
 # Conduit Vault セットアップ
 
-HashiCorp Vault の SSH Secrets Engine を使って短命 SSH 証明書（TTL=5分）を発行します。
-Vault は VM②（Conduit サーバーとは別の VM）で動かすことを想定しています。
+HashiCorp Vault の SSH Secrets Engine を使って短命 SSH 証明書を発行します（Web 接続は TTL=5分、CLI 接続は TTL=12時間）。
+Vault は VM②（Conduit サーバーとは別の VM）または同一ラボ内ネットワークで動かすことを想定しています。
 
 ## 概要
 
 ```
+[Web Browser / conduit-cli]
+    │  HTTPS (Conduit ログイン・権限検査)
+    ▼
 [Conduit Backend]
-    │  POST /v1/ssh/sign/conduit  (公開鍵 → 署名済み証明書)
+    │  POST /v1/ssh/sign/conduit  (公開鍵 + key_id + ttl → 署名済み証明書)
     ▼
 [Vault: SSH Secrets Engine]
     │  CA 秘密鍵で署名
     ▼
 [SSH Server]  ← TrustedUserCAKeys で CA 公開鍵を信頼済み
 ```
+
+Conduit バックエンドのみが Vault へ署名リクエストを行います。`conduit-cli` を含むクライアント端末に Vault トークンを配布する必要はありません。
 
 ## ディレクトリ構成
 
@@ -32,7 +37,7 @@ scripts/
 | 項目 | 設定値 |
 |------|-------|
 | ストレージ | ファイルベース（`/vault/data`） |
-| リスナー | `0.0.0.0:8200`（TLS なし、nginx で終端） |
+| リスナー | `0.0.0.0:8200`（TLS なし、ラボ内限定または nginx で終端） |
 | Web UI | 有効（`http://<VM②IP>:8200` でアクセス可） |
 
 ## 起動
@@ -68,23 +73,31 @@ bash scripts/vault-init-prod.sh
 
 ## conduit ロールの設定内容
 
+`scripts/vault-init-prod.sh` および `docker/vault/init.sh` で作成されるロール定義は以下の通りです：
+
 ```json
 {
   "key_type": "ca",
   "allow_user_certificates": true,
+  "allow_user_key_ids": true,
   "allowed_users": "*",
   "default_user": "conduit",
   "ttl": "5m",
-  "max_ttl": "10m",
+  "max_ttl": "24h",
   "default_extensions": {
     "permit-pty": "",
-    "permit-user-rc": ""
+    "permit-user-rc": "",
+    "permit-port-forwarding": ""
   }
 }
 ```
 
-- 証明書 TTL は **5分**（再接続はグレース期間内に同じトークンで行う）
-- `allowed_users: "*"` — 任意のユーザー名で証明書を発行可能
+### TTL の使い分けと `key_id` による監査
+
+- **Web ターミナル**: 署名時に `ttl: "5m"`、`key_id: "conduit:<login>:web"` を指定します。1 接続ごとの短命証明書で、再接続はグレース期間（既定 5 分）内にサーバー上の SSH セッションへ再アタッチします。
+- **`conduit-cli`**: 署名時に `ttl: "12h"`（`max_ttl: "24h"` の範囲内）、`key_id: "conduit:<login>:cli"` を指定します。ローカルキャッシュによる再利用と、`ssh` 経由のポートフォワーディング（`permit-port-forwarding`）にも対応します。
+- **実ユーザー名の記録**: `"allow_user_key_ids": true` により、Conduit は接続ユーザーごとに `key_id=conduit:<login>:web|cli` を埋め込んで署名します。接続先 Linux サーバーの `/var/log/auth.log`（OpenSSH の証明書認証ログ `ID "conduit:<login>:web|cli"`）に、共有 SSH アカウント（例: `ubuntu`）だけでなく**実際の Conduit ログインユーザー名と接続経路（web/cli）**が記録されます。
+- **`allowed_users: "*"`**: 任意の SSH ユーザー名で証明書を発行可能（実際の接続可否は Conduit 側のアカウント登録と grant で制御）。
 
 ## Conduit 専用ポリシー
 

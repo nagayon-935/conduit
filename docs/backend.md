@@ -1,6 +1,6 @@
 # Conduit バックエンド
 
-Go で実装された HTTP / WebSocket サーバーです。Web ユーザー認証・権限管理・監査を SQLite で永続化し、Vault から発行した短命 SSH 証明書（または登録アカウントに応じた認証方式）でブラウザと SSH サーバーの間をブリッジします。
+Go で実装された HTTP / WebSocket サーバーです。Web および CLI のユーザー認証・権限管理・接続履歴・監査ログを SQLite で永続化し、Vault から発行した短命 SSH 証明書で Web ターミナル（TTL=5分）と `conduit-cli`（TTL=12時間）の両方に認証基盤を提供します。
 
 ## 技術スタック
 
@@ -20,25 +20,39 @@ cmd/server/
 └── offline.go           # オフライン管理コマンド（bootstrap-admin / reset-password）
 
 cmd/cli/
-└── main.go              # conduit-cli エントリポイント
+└── main.go              # conduit-cli エントリポイント（login / logout / list / ssh / version）
 
 internal/
 ├── api/
 │   ├── handler.go       # Handler 構造体・ヘルスチェック・JSON レスポンス・ロギングミドルウェア
 │   ├── auth.go          # ルート登録・Cookie/CSRF/Origin 検証・ログイン/ログアウト/パスワード変更
+│   ├── users.go         # 管理者によるユーザー作成（一時パスワード自動生成）・更新・パスワードリセット
+│   ├── targets.go       # 管理者による接続先・SSH アカウント管理、利用者向け許可済みターゲット一覧
 │   ├── access.go        # 権限検査・セッション一覧/強制終了・アクセス権失効の即時反映・grant 管理
-│   ├── admin_users.go   # 管理者によるユーザー・接続先・SSH アカウント管理
 │   ├── registered.go    # POST /api/app/sessions（DNS ピン留め・CIDR 検証・SSH 接続確立）・録画配信
 │   ├── sharing.go       # 1回限り WS チケット発行・GET /ws・セッション共有
-│   ├── policies.go      # 運用設定（保持期間・タイムアウト・録画）と個人表示設定
+│   ├── cli.go           # CLI 用 API（/api/cli/login, logout, targets, certs）・12h 証明書発行・known_hosts 抽出
+│   ├── policies.go      # 運用設定（保持期間・タイムアウト・録画）
 │   ├── logs.go          # 接続履歴・監査イベント・管理者ヘルスチェック・共有一覧
 │   └── maintenance.go   # 定期メンテナンス（権限再検証・録画/ログ/監査/期限切れデータの保持期間処理）
+├── cli/
+│   ├── client.go        # Conduit サーバー向け HTTPS API クライアント
+│   ├── config.go        # 設定ファイル・環境変数読込（CONDUIT_SERVER_URL 等）
+│   ├── store.go         # CLI セッション・12h 証明書キャッシュ保存・ゼロ埋め削除・ターゲット解決
+│   ├── runner.go        # 一時 ssh_config / known_hosts 生成（StrictHostKeyChecking yes）とネイティブ ssh 起動
+│   └── tty.go           # TTY 判定
 ├── config/
-│   └── config.go        # 環境変数を読み込んで Config 構造体に変換
+│   ├── config.go        # 環境変数を読み込んで Config 構造体に変換
+│   └── secret.go        # ログ出力等で伏せられるシークレット型
 ├── control/
-│   ├── store.go         # SQLite スキーマ・トランザクション監査・汎用オブジェクト/ログ/共有永続化
-│   ├── identity.go      # ユーザー認証・ログインセッション管理・初期管理者ブートストラップ
-│   └── password.go      # パスワードハッシュ・ランダムトークン生成
+│   ├── store.go         # SQLite スキーマ・トランザクション監査
+│   ├── identity.go      # ユーザー認証・Web/CLI ログインセッション管理・初期管理者ブートストラップ
+│   ├── models.go        # ドメインモデル（User, Target, Account, Grant, Share, Log, Audit）
+│   ├── resources.go     # 汎用制御オブジェクト・共有・権限の保存/取得/削除
+│   ├── logs.go          # 接続履歴・監査ログの記録・検索・保持期間削除
+│   ├── policy.go        # 運用ポリシー定義（DefaultPolicy）
+│   ├── password.go      # Argon2id パスワードハッシュ・一時パスワード・ランダムトークン生成
+│   └── lock_*.go        # DB ファイルロック
 ├── recording/
 │   └── recorder.go      # asciinema v2 (.cast) セッション録画レコーダー
 ├── session/
@@ -54,7 +68,7 @@ internal/
 │   └── pty.go           # PTY リサイズ処理
 └── vault/
     ├── client.go        # VaultClient インターフェース・Client 実装
-    └── certificate.go   # POST /v1/{mount}/sign/{role} で証明書署名
+    └── certificate.go   # POST /v1/{mount}/sign/{role} で証明書署名（key_id・ttl 指定対応）
 ```
 
 ## 主な API エンドポイント
@@ -63,38 +77,63 @@ internal/
 |---------|------|------|
 | `GET` | `/healthz` | Liveness ヘルスチェック |
 | `GET` | `/api/auth/csrf` | CSRF トークン取得 |
-| `POST` | `/api/auth/login` | ログイン（Cookie セッション発行） |
+| `POST` | `/api/auth/login` | Web ログイン（Cookie セッション発行） |
 | `GET` | `/api/auth/me` | ログイン中ユーザー情報取得 |
-| `POST` | `/api/auth/logout` | ログアウト（任意で所有 SSH セッションも終了） |
+| `POST` | `/api/auth/logout` | Web ログアウト（任意で所有 SSH セッションも終了） |
 | `POST` | `/api/auth/password` | パスワード変更 |
+| `POST` | `/api/cli/login` | CLI ログイン（Bearer トークン発行） |
+| `POST` | `/api/cli/logout` | CLI ログアウト（トークン失効） |
+| `GET` | `/api/cli/targets` | CLI ユーザーに許可された接続先・アカウント一覧 |
+| `POST` | `/api/cli/certs` | CLI 用 12h 証明書署名と `known_hosts` エントリ返却 |
 | `GET` | `/api/app/targets` | 利用者に許可された接続先・アカウント一覧 |
 | `POST` | `/api/app/sessions` | 登録済みアカウントへ SSH 接続してセッションを作成 |
 | `GET` | `/api/app/sessions` | 自分のアクティブセッション一覧 |
-| `DELETE` | `/api/app/sessions/{id}` | セッションを終了 |
+| `GET` / `DELETE` | `/api/app/sessions/{id}` | セッション詳細取得 / 終了 |
 | `POST` | `/api/app/sessions/{id}/ws-ticket` | WebSocket 接続用の 1 回限りチケットを発行 |
-| `GET` | `/ws?ticket=...` | WebSocket にアップグレードしてターミナルストリームを開始 |
+| `GET` | `/api/app/sessions/{id}/share-candidates` | 共有先候補ユーザー一覧 |
 | `GET` / `POST` | `/api/app/sessions/{id}/shares` | セッション共有の一覧・作成 |
+| `DELETE` | `/api/app/sessions/{id}/shares/{share}` | セッション共有の停止 |
+| `GET` | `/api/app/shared/{share}` | 共有セッション情報の取得 |
+| `POST` | `/api/app/shared/{share}/ws-ticket` | 共有閲覧用 WS チケット発行 |
+| `GET` | `/ws?ticket=...` | WebSocket にアップグレードしてターミナルストリームを開始 |
 | `GET` | `/api/app/logs` | 自分の接続履歴一覧 |
 | `GET` | `/api/app/recordings/{id}` | セッション録画（asciinema `.cast`）の取得 |
-| `GET` / `PATCH` | `/api/app/preferences` | 個人の表示設定・お気に入り更新 |
-| `*` | `/api/admin/*` | 管理者 API（ユーザー・接続先・アカウント・権限・設定・監査・全体履歴） |
+| `*` | `/api/admin/*` | 管理者 API（ユーザー・接続先・アカウント・権限・セッション・共有・設定・監査・全体履歴・稼働状態） |
 
 ## 接続フロー
 
-```
+### 認証方式
+
+- **接続先アカウント**: `vault`（Vault 短命 SSH 証明書）のみに対応。
+- **踏み台アカウント（任意・1 段）**: `vault` または `pubkey`（接続時にユーザーが秘密鍵/パスフレーズを指定）に対応。
+
+### Web ターミナル接続
+
+```text
 POST /api/app/sessions
   1. Cookie / CSRF / Origin と対象アカウントへの connect 権限を検証
   2. 接続先（および踏み台）のホスト名を解決し、禁止アドレスと SSH_ALLOWED_CIDRS を検証して IP をピン留め
-  3. 認証方式に応じて認証情報を準備（Vault の場合はメモリ上で Ed25519 鍵ペアを生成し短命証明書を取得）
-  4. ピン留めした IP へ SSH 接続を確立し PTY を起動
-  5. 接続中に権限や設定が変更されていないか再確認し、セッションと接続ログを登録
+  3. メモリ上で Ed25519 鍵ペアを生成し、Vault から短命証明書（TTL=5m, key_id=conduit:<login>:web）を取得
+  4. ピン留めした IP へ SSH 接続を確立し PTY を起動（踏み台 pubkey 時のみ指定された秘密鍵を使用）
+  5. 接続中に権限や設定が変更されていないか再確認し、セッションと接続ログ（source="web"）を登録
 
 POST /api/app/sessions/{id}/ws-ticket → GET /ws?ticket=<ticket>
   1. 30 秒有効・1 回限りのチケットを検証して消費
   2. WebSocket にアップグレードしセッションへアタッチ
   3. readPump / sshToClientPumpDrained: SSH stdout → 全 WebSocket へブロードキャスト
   4. writePump / StartStdinForwarder: WebSocket → SSH stdin（バイナリ=入力、テキスト=ping/resize 制御）
-  5. WS 切断後も再接続猶予期間（デフォルト 15 分）セッションを保持
+  5. WS 切断後も再接続猶予期間（デフォルト 5 分）セッションを保持
+```
+
+### conduit-cli 証明書発行
+
+```text
+POST /api/cli/certs
+  1. Bearer トークンと対象アカウントへの connect 権限を検証
+  2. 接続先（および踏み台）の DNS/IP と SSH_ALLOWED_CIDRS を検証
+  3. KNOWN_HOSTS_PATH から対象ホスト・踏み台の検証済みホスト鍵エントリを抽出
+  4. クライアントから送信された Ed25519 公開鍵に対し Vault で署名（TTL=12h, key_id=conduit:<login>:cli）
+  5. 発行中に権限や設定が変更されていないか再確認し、接続ログ（source="cli"）を記録して証明書と known_hosts を返却
 ```
 
 ## 環境変数
@@ -112,7 +151,7 @@ POST /api/app/sessions/{id}/ws-ticket → GET /ws?ticket=<ticket>
 | `SSH_ALLOWED_CIDRS` | | 空（全拒否） | 接続を許可する SSH ターゲット/踏み台の CIDR（カンマ区切り） |
 | `TRUSTED_PROXY_CIDRS` | | 空 | `X-Real-IP` ヘッダーを信頼するリバースプロキシの CIDR |
 | `DB_PATH` | | `./data/conduit.db` | SQLite データベースファイルパス |
-| `GRACE_PERIOD` | | `15m` | 切断後のセッション保持期間（初期値） |
+| `GRACE_PERIOD` | | `5m` | 切断後のセッション保持期間（初期値） |
 | `SESSION_GC_INTERVAL` | | `1m` | 期限切れセッション GC 間隔 |
 | `SESSION_IDLE_TIMEOUT` | | `30m` | 無入力セッションの自動切断時間（`0` で無効） |
 | `RECORDING_ENABLED` | | `false` | セッション録画の初期有効状態 |

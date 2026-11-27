@@ -4,29 +4,23 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/viper"
 )
 
 // Config holds the resolved configuration for conduit-cli.
 type Config struct {
-	VaultAddr     string
-	VaultToken    string
-	VaultSSHMount string
-	VaultSSHRole  string
-	DefaultAuth   string
-	KnownHosts    string
-	DefaultPort   int
-	LogLevel      string
+	ServerURL    string
+	CACert       string
+	Insecure     bool
+	KnownHosts   string
+	JumpIdentity string
+	LogLevel     string
+	ConfigDir    string
 }
 
 const (
-	// DefaultVaultSSHMount is the default Vault SSH secrets engine mount path.
-	DefaultVaultSSHMount = "ssh"
-	// DefaultAuth is the default SSH authentication type.
-	DefaultAuth = "vault"
-	// DefaultPort is the default SSH port.
-	DefaultPort = 22
 	// DefaultLogLevel is the default log verbosity.
 	DefaultLogLevel = "silent"
 )
@@ -34,46 +28,70 @@ const (
 // RegisterEnvBindings binds environment variables to viper keys.
 // This should be called before LoadConfig.
 func RegisterEnvBindings() {
-	_ = viper.BindEnv("vault.addr", "VAULT_ADDR")
-	_ = viper.BindEnv("vault.token", "VAULT_TOKEN")
-	_ = viper.BindEnv("vault.ssh_mount", "VAULT_SSH_MOUNT")
-	_ = viper.BindEnv("vault.ssh_role", "VAULT_SSH_ROLE")
-	_ = viper.BindEnv("ssh.default_auth", "CONDUIT_DEFAULT_AUTH")
+	_ = viper.BindEnv("server.url", "CONDUIT_SERVER_URL")
+	_ = viper.BindEnv("server.ca_cert", "CONDUIT_CA_CERT")
+	_ = viper.BindEnv("server.insecure", "CONDUIT_INSECURE")
 	_ = viper.BindEnv("ssh.known_hosts", "CONDUIT_KNOWN_HOSTS")
-	_ = viper.BindEnv("ssh.port", "CONDUIT_SSH_PORT")
+	_ = viper.BindEnv("ssh.jump_identity", "CONDUIT_JUMP_IDENTITY")
 	_ = viper.BindEnv("log.level", "CONDUIT_LOG_LEVEL")
+}
+
+// ResolveConfigDir returns the configuration/cache directory path.
+func ResolveConfigDir() (string, error) {
+	if v := strings.TrimSpace(os.Getenv("CONDUIT_CONFIG")); v != "" {
+		return v, nil
+	}
+	if v := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); v != "" {
+		return filepath.Join(v, "conduit"), nil
+	}
+	home, err := userHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".config", "conduit"), nil
+}
+
+func userHomeDir() (string, error) {
+	if home := os.Getenv("HOME"); home != "" {
+		return home, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("determine user home directory: %w", err)
+	}
+	return home, nil
+}
+
+// EnsureDir0700 creates dir if missing and enforces 0700 permissions.
+func EnsureDir0700(dir string) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	return os.Chmod(dir, 0700)
 }
 
 // LoadConfig reads the configuration file (if present) and environment variables,
 // applies defaults, and returns a resolved Config.
 func LoadConfig(configPath string) (*Config, error) {
-	viper.SetDefault("vault.ssh_mount", DefaultVaultSSHMount)
-	viper.SetDefault("ssh.default_auth", DefaultAuth)
-	viper.SetDefault("ssh.port", DefaultPort)
 	viper.SetDefault("log.level", DefaultLogLevel)
 
-	home := os.Getenv("HOME")
-	if home == "" {
-		var err error
-		home, err = os.UserHomeDir()
-		if err != nil {
-			return nil, fmt.Errorf("determine user home directory: %w", err)
-		}
+	home, err := userHomeDir()
+	if err != nil {
+		return nil, err
 	}
 	viper.SetDefault("ssh.known_hosts", filepath.Join(home, ".ssh", "known_hosts"))
+
+	configDir, err := ResolveConfigDir()
+	if err != nil {
+		return nil, err
+	}
 
 	if configPath != "" {
 		viper.SetConfigFile(configPath)
 	} else {
 		viper.SetConfigName("config")
 		viper.SetConfigType("yaml")
-		if v := os.Getenv("CONDUIT_CONFIG"); v != "" {
-			viper.AddConfigPath(v)
-		}
-		if v := os.Getenv("XDG_CONFIG_HOME"); v != "" {
-			viper.AddConfigPath(filepath.Join(v, "conduit"))
-		}
-		viper.AddConfigPath(filepath.Join(home, ".config", "conduit"))
+		viper.AddConfigPath(configDir)
 	}
 
 	if err := viper.ReadInConfig(); err != nil {
@@ -82,36 +100,17 @@ func LoadConfig(configPath string) (*Config, error) {
 		}
 	}
 
-	return buildConfig()
+	return buildConfig(configDir), nil
 }
 
-func buildConfig() (*Config, error) {
-	knownHosts := os.ExpandEnv(viper.GetString("ssh.known_hosts"))
-
-	cfg := &Config{
-		VaultAddr:     viper.GetString("vault.addr"),
-		VaultToken:    viper.GetString("vault.token"),
-		VaultSSHMount: viper.GetString("vault.ssh_mount"),
-		VaultSSHRole:  viper.GetString("vault.ssh_role"),
-		DefaultAuth:   viper.GetString("ssh.default_auth"),
-		KnownHosts:    knownHosts,
-		DefaultPort:   viper.GetInt("ssh.port"),
-		LogLevel:      viper.GetString("log.level"),
+func buildConfig(configDir string) *Config {
+	return &Config{
+		ServerURL:    strings.TrimRight(strings.TrimSpace(viper.GetString("server.url")), "/"),
+		CACert:       os.ExpandEnv(strings.TrimSpace(viper.GetString("server.ca_cert"))),
+		Insecure:     viper.GetBool("server.insecure"),
+		KnownHosts:   os.ExpandEnv(strings.TrimSpace(viper.GetString("ssh.known_hosts"))),
+		JumpIdentity: os.ExpandEnv(strings.TrimSpace(viper.GetString("ssh.jump_identity"))),
+		LogLevel:     strings.TrimSpace(viper.GetString("log.level")),
+		ConfigDir:    configDir,
 	}
-
-	if cfg.VaultAddr == "" {
-		return nil, fmt.Errorf("VAULT_ADDR environment variable is required")
-	}
-	if cfg.VaultToken == "" {
-		return nil, fmt.Errorf("VAULT_TOKEN environment variable is required")
-	}
-	if cfg.VaultSSHRole == "" {
-		return nil, fmt.Errorf("VAULT_SSH_ROLE environment variable is required")
-	}
-
-	if cfg.DefaultAuth != "vault" && cfg.DefaultAuth != "password" && cfg.DefaultAuth != "pubkey" {
-		return nil, fmt.Errorf("invalid default auth type %q; must be vault, password, or pubkey", cfg.DefaultAuth)
-	}
-
-	return cfg, nil
 }

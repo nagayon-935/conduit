@@ -14,100 +14,56 @@ func resetViper(t *testing.T) {
 	RegisterEnvBindings()
 }
 
-func TestLoadConfig_Defaults(t *testing.T) {
+func TestLoadConfig_DefaultsAndEnv(t *testing.T) {
 	resetViper(t)
-	os.Setenv("VAULT_ADDR", "https://vault.example.com:8200")
-	os.Setenv("VAULT_TOKEN", "test-token")
-	os.Setenv("VAULT_SSH_ROLE", "conduit-cli-role")
-	defer func() {
-		os.Unsetenv("VAULT_ADDR")
-		os.Unsetenv("VAULT_TOKEN")
-		os.Unsetenv("VAULT_SSH_ROLE")
-	}()
+	cfgDir := t.TempDir()
+	t.Setenv("CONDUIT_CONFIG", cfgDir)
+	t.Setenv("CONDUIT_SERVER_URL", "https://conduit.example.com/")
+	t.Setenv("CONDUIT_CA_CERT", "/etc/conduit/ca.pem")
+	t.Setenv("CONDUIT_INSECURE", "true")
+	t.Setenv("CONDUIT_JUMP_IDENTITY", "/home/user/.ssh/id_bastion")
 
 	cfg, err := LoadConfig("")
 	if err != nil {
 		t.Fatalf("LoadConfig: unexpected error: %v", err)
 	}
 
-	if cfg.VaultAddr != "https://vault.example.com:8200" {
-		t.Errorf("VaultAddr = %q, want %q", cfg.VaultAddr, "https://vault.example.com:8200")
+	if cfg.ServerURL != "https://conduit.example.com" {
+		t.Errorf("ServerURL = %q, want %q", cfg.ServerURL, "https://conduit.example.com")
 	}
-	if cfg.VaultSSHMount != "ssh" {
-		t.Errorf("VaultSSHMount = %q, want %q", cfg.VaultSSHMount, "ssh")
+	if cfg.CACert != "/etc/conduit/ca.pem" {
+		t.Errorf("CACert = %q, want /etc/conduit/ca.pem", cfg.CACert)
 	}
-	if cfg.DefaultAuth != "vault" {
-		t.Errorf("DefaultAuth = %q, want %q", cfg.DefaultAuth, "vault")
+	if !cfg.Insecure {
+		t.Errorf("Insecure = false, want true")
 	}
-	if cfg.DefaultPort != 22 {
-		t.Errorf("DefaultPort = %d, want %d", cfg.DefaultPort, 22)
+	if cfg.JumpIdentity != "/home/user/.ssh/id_bastion" {
+		t.Errorf("JumpIdentity = %q", cfg.JumpIdentity)
 	}
 	if cfg.LogLevel != "silent" {
-		t.Errorf("LogLevel = %q, want %q", cfg.LogLevel, "silent")
+		t.Errorf("LogLevel = %q, want silent", cfg.LogLevel)
 	}
 	if cfg.KnownHosts == "" {
 		t.Error("KnownHosts should have a default value")
 	}
-}
-
-func TestLoadConfig_MissingVaultAddr(t *testing.T) {
-	resetViper(t)
-	os.Setenv("VAULT_TOKEN", "test-token")
-	os.Setenv("VAULT_SSH_ROLE", "conduit-cli-role")
-	defer func() {
-		os.Unsetenv("VAULT_TOKEN")
-		os.Unsetenv("VAULT_SSH_ROLE")
-	}()
-
-	_, err := LoadConfig("")
-	if err == nil {
-		t.Fatal("LoadConfig: expected error for missing VAULT_ADDR")
-	}
-}
-
-func TestLoadConfig_MissingVaultToken(t *testing.T) {
-	resetViper(t)
-	os.Setenv("VAULT_ADDR", "https://vault.example.com:8200")
-	os.Setenv("VAULT_SSH_ROLE", "conduit-cli-role")
-	defer func() {
-		os.Unsetenv("VAULT_ADDR")
-		os.Unsetenv("VAULT_SSH_ROLE")
-	}()
-
-	_, err := LoadConfig("")
-	if err == nil {
-		t.Fatal("LoadConfig: expected error for missing VAULT_TOKEN")
-	}
-}
-
-func TestLoadConfig_MissingVaultSSHRole(t *testing.T) {
-	resetViper(t)
-	os.Setenv("VAULT_ADDR", "https://vault.example.com:8200")
-	os.Setenv("VAULT_TOKEN", "test-token")
-	defer func() {
-		os.Unsetenv("VAULT_ADDR")
-		os.Unsetenv("VAULT_TOKEN")
-	}()
-
-	_, err := LoadConfig("")
-	if err == nil {
-		t.Fatal("LoadConfig: expected error for missing VAULT_SSH_ROLE")
+	if cfg.ConfigDir != cfgDir {
+		t.Errorf("ConfigDir = %q, want %q", cfg.ConfigDir, cfgDir)
 	}
 }
 
 func TestLoadConfig_FromFile(t *testing.T) {
 	resetViper(t)
 	tmpDir := t.TempDir()
+	t.Setenv("CONDUIT_CONFIG", tmpDir)
 	configPath := filepath.Join(tmpDir, "config.yaml")
 	content := `
-vault:
-  addr: "https://vault.file.example.com:8200"
-  ssh_mount: "ssh-engine"
-  ssh_role: "cli-role"
+server:
+  url: "https://conduit.file.example.com:8443/"
+  ca_cert: "$HOME/ca.crt"
+  insecure: false
 ssh:
-  default_auth: "pubkey"
   known_hosts: "$HOME/.ssh/known_hosts"
-  port: 2222
+  jump_identity: "$HOME/.ssh/id_jump"
 log:
   level: "debug"
 `
@@ -115,49 +71,33 @@ log:
 		t.Fatalf("write config file: %v", err)
 	}
 
-	os.Setenv("VAULT_TOKEN", "test-token")
-	defer os.Unsetenv("VAULT_TOKEN")
-
 	cfg, err := LoadConfig(configPath)
 	if err != nil {
 		t.Fatalf("LoadConfig: unexpected error: %v", err)
 	}
 
-	if cfg.VaultAddr != "https://vault.file.example.com:8200" {
-		t.Errorf("VaultAddr = %q, want %q", cfg.VaultAddr, "https://vault.file.example.com:8200")
-	}
-	if cfg.VaultSSHMount != "ssh-engine" {
-		t.Errorf("VaultSSHMount = %q, want %q", cfg.VaultSSHMount, "ssh-engine")
-	}
-	if cfg.VaultSSHRole != "cli-role" {
-		t.Errorf("VaultSSHRole = %q, want %q", cfg.VaultSSHRole, "cli-role")
-	}
-	if cfg.DefaultAuth != "pubkey" {
-		t.Errorf("DefaultAuth = %q, want %q", cfg.DefaultAuth, "pubkey")
-	}
-	if cfg.DefaultPort != 2222 {
-		t.Errorf("DefaultPort = %d, want %d", cfg.DefaultPort, 2222)
+	if cfg.ServerURL != "https://conduit.file.example.com:8443" {
+		t.Errorf("ServerURL = %q", cfg.ServerURL)
 	}
 	if cfg.LogLevel != "debug" {
-		t.Errorf("LogLevel = %q, want %q", cfg.LogLevel, "debug")
+		t.Errorf("LogLevel = %q, want debug", cfg.LogLevel)
+	}
+	if cfg.JumpIdentity == "" {
+		t.Error("JumpIdentity should be set from config.yaml")
 	}
 }
 
-func TestLoadConfig_InvalidAuthType(t *testing.T) {
-	resetViper(t)
-	os.Setenv("VAULT_ADDR", "https://vault.example.com:8200")
-	os.Setenv("VAULT_TOKEN", "test-token")
-	os.Setenv("VAULT_SSH_ROLE", "conduit-cli-role")
-	os.Setenv("CONDUIT_DEFAULT_AUTH", "invalid")
-	defer func() {
-		os.Unsetenv("VAULT_ADDR")
-		os.Unsetenv("VAULT_TOKEN")
-		os.Unsetenv("VAULT_SSH_ROLE")
-		os.Unsetenv("CONDUIT_DEFAULT_AUTH")
-	}()
+func TestResolveConfigDir_Priority(t *testing.T) {
+	t.Setenv("CONDUIT_CONFIG", "/tmp/custom-conduit")
+	t.Setenv("XDG_CONFIG_HOME", "/tmp/xdg")
+	dir, err := ResolveConfigDir()
+	if err != nil || dir != "/tmp/custom-conduit" {
+		t.Fatalf("got %q, %v; want /tmp/custom-conduit", dir, err)
+	}
 
-	_, err := LoadConfig("")
-	if err == nil {
-		t.Fatal("LoadConfig: expected error for invalid auth type")
+	t.Setenv("CONDUIT_CONFIG", "")
+	dir, err = ResolveConfigDir()
+	if err != nil || dir != filepath.Join("/tmp/xdg", "conduit") {
+		t.Fatalf("got %q, %v; want /tmp/xdg/conduit", dir, err)
 	}
 }

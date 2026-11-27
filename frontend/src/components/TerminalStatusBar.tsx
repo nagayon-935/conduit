@@ -1,4 +1,3 @@
-import { themes } from '../themes';
 import { formatReconnectDeadline } from '../utils/format';
 
 interface TerminalStatusBarProps {
@@ -8,8 +7,6 @@ interface TerminalStatusBarProps {
   expiresAt: string;
   isConnected: boolean;
   readOnly: boolean;
-  currentThemeKey: string;
-  onThemeChange: (key: string) => void;
   onDisconnect: () => void;
   // Share controls (owners only)
   activeShareToken: string | null;
@@ -22,7 +19,7 @@ interface TerminalStatusBarProps {
 /** The terminal's top status bar: connection state, session info, and controls. */
 export function TerminalStatusBar({
   host, port, user, expiresAt, isConnected, readOnly,
-  currentThemeKey, onThemeChange, onDisconnect,
+  onDisconnect,
   activeShareToken, shareCopied, viewerCount, onShare, onRevokeShare,
 }: TerminalStatusBarProps) {
   return (
@@ -83,17 +80,6 @@ export function TerminalStatusBar({
             </button>
           </>
         )}
-
-        <select
-          className="theme-select"
-          value={currentThemeKey}
-          onChange={(e) => onThemeChange(e.target.value)}
-          title="Select terminal theme"
-        >
-          {Object.entries(themes).map(([key, t]) => (
-            <option key={key} value={key}>{t.name}</option>
-          ))}
-        </select>
 
         <button
           type="button"

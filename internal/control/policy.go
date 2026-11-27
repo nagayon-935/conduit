@@ -17,7 +17,7 @@ type Policy struct {
 }
 
 func DefaultPolicy() Policy {
-	return Policy{Revision: 1, GraceMinutes: 15, SSHIdleMinutes: 30, LoginHours: 8, LoginIdleMinutes: 60, ShareTTL: 60, RecordingDays: 30, LogDays: 90, AuditDays: 180, RecordingBytes: 10 * 1024 * 1024 * 1024}
+	return Policy{Revision: 1, GraceMinutes: 5, SSHIdleMinutes: 30, LoginHours: 8, LoginIdleMinutes: 60, ShareTTL: 60, RecordingDays: 30, LogDays: 90, AuditDays: 180, RecordingBytes: 10 * 1024 * 1024 * 1024}
 }
 func (s *Store) Policy() (Policy, error) {
 	p := DefaultPolicy()

@@ -2,6 +2,7 @@ package sshconn
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,20 @@ import (
 
 	"golang.org/x/crypto/ssh"
 )
+
+func testCertCredentials(t *testing.T, principal string) ([]byte, []byte) {
+	t.Helper()
+	caSigner, err := ssh.NewSignerFromKey(generateEd25519Key(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := generateEd25519Key(t)
+	pub, err := ssh.NewPublicKey(key.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return marshalPrivKeyPEM(t, key), []byte(signCert(t, pub, caSigner, []string{principal}))
+}
 
 // serveSetupStage accepts one connection and stalls at a selected setup stage.
 // reached lets the test cancel only after the operation is actually blocked.
@@ -124,10 +139,12 @@ func TestDial_CancelClosesSetupConnection(t *testing.T) {
 		t.Run(stage, func(t *testing.T) {
 			t.Parallel()
 			port, reached, closed := serveSetupStage(t, stage)
-			req := ConnectRequest{Host: "127.0.0.1", Port: port, User: "user", AuthType: "password", Password: "test"}
+			priv, cert := testCertCredentials(t, "user")
+			req := ConnectRequest{Host: "127.0.0.1", Port: port, User: "user", PrivateKey: priv, Certificate: cert}
 			if stage == "tunnel" || stage == "target-handshake" {
+				jpriv, jcert := testCertCredentials(t, "user")
 				req.JumpHost, req.JumpPort, req.JumpUser = req.Host, port, req.User
-				req.JumpAuthType, req.JumpPassword = "password", "test"
+				req.JumpAuthType, req.JumpPrivateKey, req.JumpCertificate = "vault", jpriv, jcert
 				req.Host, req.Port = "target.example", 22
 			}
 			ctx, cancel := context.WithCancel(context.Background())
@@ -169,10 +186,11 @@ func TestDial_CancelClosesSetupConnection(t *testing.T) {
 func TestDial_ContextDeadlineClosesHandshake(t *testing.T) {
 	t.Parallel()
 	port, _, closed := serveSetupStage(t, "handshake")
+	priv, cert := testCertCredentials(t, "user")
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	_, _, _, _, err := NewDialer("").Dial(ctx, ConnectRequest{
-		Host: "127.0.0.1", Port: port, User: "user", AuthType: "password", Password: "test",
+		Host: "127.0.0.1", Port: port, User: "user", PrivateKey: priv, Certificate: cert,
 	})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Dial error = %v, want deadline exceeded", err)
@@ -198,12 +216,13 @@ func TestDial_ProxyJumpSuccessOutlivesContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	jpriv, jcert := testCertCredentials(t, "jumpuser")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	client, sess, stdin, stdout, err := NewDialer("").Dial(ctx, ConnectRequest{
 		Host: "127.0.0.1", Port: port, User: "testuser",
 		PrivateKey: marshalPrivKeyPEM(t, key), Certificate: []byte(signCert(t, pub, caSigner, []string{"testuser"})),
-		JumpHost: "127.0.0.1", JumpPort: jumpPort, JumpUser: "jumpuser", JumpAuthType: "password", JumpPassword: "test",
+		JumpHost: "127.0.0.1", JumpPort: jumpPort, JumpUser: "jumpuser", JumpAuthType: "vault", JumpPrivateKey: jpriv, JumpCertificate: jcert,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -237,5 +256,37 @@ func TestDial_ProxyJumpSuccessOutlivesContext(t *testing.T) {
 	case <-jumpClosed:
 	case <-time.After(time.Second):
 		t.Fatal("jump connection remains open after target client closes")
+	}
+}
+
+func TestBuildJumpAuthMethods(t *testing.T) {
+	t.Parallel()
+
+	priv, cert := testCertCredentials(t, "jumpuser")
+	if methods, err := buildJumpAuthMethods("vault", priv, cert, nil, nil); err != nil || len(methods) != 1 {
+		t.Fatalf("vault jump auth failed: methods=%d err=%v", len(methods), err)
+	}
+	if methods, err := buildJumpAuthMethods("", priv, cert, nil, nil); err != nil || len(methods) != 1 {
+		t.Fatalf("empty jump auth failed: methods=%d err=%v", len(methods), err)
+	}
+	if _, err := buildJumpAuthMethods("password", nil, nil, nil, nil); err == nil {
+		t.Fatal("expected password jump auth to be rejected")
+	}
+
+	rawKey := generateEd25519Key(t)
+	if methods, err := buildJumpAuthMethods("pubkey", nil, nil, marshalPrivKeyPEM(t, rawKey), nil); err != nil || len(methods) != 1 {
+		t.Fatalf("unencrypted pubkey jump auth failed: methods=%d err=%v", len(methods), err)
+	}
+
+	encBlock, err := ssh.MarshalPrivateKeyWithPassphrase(rawKey, "", []byte("secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encPEM := pem.EncodeToMemory(encBlock)
+	if _, err := buildJumpAuthMethods("pubkey", nil, nil, encPEM, nil); !errors.Is(err, ErrPassphraseRequired) {
+		t.Fatalf("expected ErrPassphraseRequired, got %v", err)
+	}
+	if methods, err := buildJumpAuthMethods("pubkey", nil, nil, encPEM, []byte("secret")); err != nil || len(methods) != 1 {
+		t.Fatalf("encrypted pubkey jump auth failed: methods=%d err=%v", len(methods), err)
 	}
 }

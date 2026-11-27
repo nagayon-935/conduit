@@ -1,7 +1,4 @@
-export type AuthType = "vault" | "password" | "pubkey";
-
-/** Terminal pane layout: single / side-by-side / top-bottom / 2×2 grid */
-export type LayoutType = "1" | "2v" | "2h" | "4";
+export type AuthType = "vault" | "pubkey";
 
 export interface ApiError {
   error: string;
@@ -101,12 +98,6 @@ export interface Share {
   expires_at: number;
 }
 
-export interface Preferences {
-  theme: string;
-  font_size: number;
-  favorites: string[];
-}
-
 export interface Log {
   id: string;
   owner_user_id?: string;
@@ -118,6 +109,7 @@ export interface Log {
   error?: string;
   termination_reason?: string;
   has_recording: boolean;
+  source?: "web" | "cli";
 }
 
 export interface SharedSession {

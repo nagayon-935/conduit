@@ -10,7 +10,6 @@ import {
   useAction,
   useData,
 } from "../common";
-import { LegacyProfiles } from "../LegacyProfiles";
 
 const emptyTarget: Target = {
   id: "",
@@ -55,7 +54,6 @@ export function useAccounts(targets: Target[]) {
 }
 
 export function TargetsPage() {
-  const [legacy, setLegacy] = useState(false);
   const list = useData<Target[]>("/api/admin/targets", []);
   const all = useAccounts(list.data);
   const [editing, setEditing] = useState<Target | null>(null);
@@ -69,13 +67,6 @@ export function TargetsPage() {
       </p>
       <ErrorMessage message={list.error || all.error} />
       <button onClick={() => setEditing(emptyTarget)}>接続先を追加</button>
-      <button onClick={() => setLegacy(true)}>旧プロファイルを確認</button>
-      {legacy && (
-        <LegacyProfiles
-          onClose={() => setLegacy(false)}
-          onImported={list.refresh}
-        />
-      )}
       {!list.loading && list.data.length === 0 && (
         <div className="portal-empty">
           <h2>最初の接続先を登録しましょう</h2>
@@ -273,15 +264,19 @@ function AccountEditor({
 }) {
   const [a, setAccount] = useState(value);
   const action = useAction();
+  const isPubkey = a.auth_type === "pubkey";
   return (
     <Dialog title="SSH アカウントを設定" onClose={onClose}>
       <form
         onSubmit={(e) => {
           e.preventDefault();
           void action.run(async () => {
+            const payload: Account = isPubkey
+              ? { ...a, sharing_enabled: false, recording_enabled: false }
+              : a;
             await mutate(
               `/api/admin/targets/${a.target_id}/accounts${a.id ? `/${a.id}` : ""}`,
-              a,
+              payload,
               a.id ? "PATCH" : "POST",
             );
             onSaved();
@@ -298,22 +293,28 @@ function AccountEditor({
         <Field label="SSH 認証方式">
           <select
             value={a.auth_type}
-            onChange={(e) =>
+            onChange={(e) => {
+              const auth_type = e.target.value as Account["auth_type"];
               setAccount({
                 ...a,
-                auth_type: e.target.value as Account["auth_type"],
-              })
-            }
+                auth_type,
+                ...(auth_type === "pubkey"
+                  ? { sharing_enabled: false, recording_enabled: false }
+                  : {}),
+              });
+            }}
           >
             <option value="vault">Vault 証明書</option>
-            <option value="password">SSH パスワード</option>
-            <option value="pubkey">SSH 秘密鍵</option>
+            <option value="pubkey">SSH 公開鍵（踏み台専用）</option>
           </select>
         </Field>
-        <p>
-          SSH
-          パスワードや秘密鍵は接続時にユーザーが入力します。サーバーには保存しません。
-        </p>
+        {isPubkey ? (
+          <p>
+            公開鍵アカウントは他ターゲットの踏み台としてのみ使用できます（直接接続・権限付与はできません）。
+          </p>
+        ) : (
+          <p>接続先は Vault 証明書で認証します。</p>
+        )}
         <Toggle
           label="有効"
           checked={a.enabled}
@@ -321,12 +322,14 @@ function AccountEditor({
         />
         <Toggle
           label="読み取り専用共有を許可"
-          checked={a.sharing_enabled}
+          checked={isPubkey ? false : a.sharing_enabled}
+          disabled={isPubkey}
           onChange={(sharing_enabled) => setAccount({ ...a, sharing_enabled })}
         />
         <Toggle
           label="端末を録画（サーバーの録画設定が有効な場合）"
-          checked={a.recording_enabled}
+          checked={isPubkey ? false : a.recording_enabled}
+          disabled={isPubkey}
           onChange={(recording_enabled) =>
             setAccount({ ...a, recording_enabled })
           }

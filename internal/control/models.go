@@ -12,9 +12,9 @@ type User struct {
 }
 
 type Login struct {
-	Hash, UserID, CSRF string
-	Version            int
-	Created, Active    int64
+	Hash, UserID, CSRF, Kind string
+	Version                  int
+	Created, Active          int64
 }
 
 type Target struct {
@@ -68,6 +68,7 @@ type Log struct {
 	Reason    string `json:"termination_reason,omitempty"`
 	Recording bool   `json:"has_recording"`
 	Path      string `json:"-"`
+	Source    string `json:"source"`
 }
 
 type Audit struct {

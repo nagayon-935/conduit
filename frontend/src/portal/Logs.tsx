@@ -101,6 +101,7 @@ export function Logs({ admin }: { admin: boolean }) {
             <thead>
               <tr>
                 {admin && <th>所有者</th>}
+                <th>経路</th>
                 <th>SSH 接続</th>
                 <th>開始</th>
                 <th>終了</th>
@@ -109,28 +110,38 @@ export function Logs({ admin }: { admin: boolean }) {
               </tr>
             </thead>
             <tbody>
-              {entries.map((l) => (
-                <tr key={l.id}>
-                  {admin && <td>{l.owner_user_id || "移行前の履歴"}</td>}
-                  <td>
-                    {l.user}@{l.host}:{l.port}
-                  </td>
-                  <td>{date(l.connected_at)}</td>
-                  <td>{date(l.disconnected_at)}</td>
-                  <td>{l.error || l.termination_reason || "接続中"}</td>
-                  <td>
-                    {l.has_recording && (
-                      <button
-                        onClick={() =>
-                          setPlayback(`${prefix}/recordings/${l.id}`)
-                        }
-                      >
-                        再生
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              ))}
+              {entries.map((l) => {
+                const isCLI =
+                  l.source === "cli" ||
+                  l.termination_reason === "cli_cert_issued";
+                return (
+                  <tr key={l.id}>
+                    {admin && <td>{l.owner_user_id || "移行前の履歴"}</td>}
+                    <td>{isCLI ? "CLI" : "Web"}</td>
+                    <td>
+                      {l.user}@{l.host}:{l.port}
+                    </td>
+                    <td>{date(l.connected_at)}</td>
+                    <td>{isCLI ? "—" : date(l.disconnected_at)}</td>
+                    <td>
+                      {isCLI
+                        ? l.error || "証明書発行 (CLI)"
+                        : l.error || l.termination_reason || "接続中"}
+                    </td>
+                    <td>
+                      {l.has_recording && (
+                        <button
+                          onClick={() =>
+                            setPlayback(`${prefix}/recordings/${l.id}`)
+                          }
+                        >
+                          再生
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

@@ -52,8 +52,6 @@ export function Terminal({
     initTerminal,
     disposeTerminal,
     changeFontSize,
-    setTheme,
-    currentThemeKey,
     search,
   } = useTerminal();
 
@@ -147,8 +145,6 @@ export function Terminal({
         expiresAt={expiresAt}
         isConnected={isConnected}
         readOnly={readOnly}
-        currentThemeKey={currentThemeKey}
-        onThemeChange={setTheme}
         onDisconnect={handleDisconnect}
         activeShareToken={null}
         shareCopied={false}

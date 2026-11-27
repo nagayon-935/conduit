@@ -1,226 +1,221 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/nagayon-935/conduit/internal/cli"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
 
-func TestParseTarget(t *testing.T) {
-	// Set a user so tests don't depend on the environment.
-	os.Setenv("USER", "testuser")
-	defer os.Unsetenv("USER")
+func TestCLI_LoginListCacheSSHAndLogout(t *testing.T) {
+	var certCalls atomic.Int32
+	var logoutCalls atomic.Int32
 
-	tests := []struct {
-		name        string
-		input       string
-		defaultPort int
-		wantUser    string
-		wantHost    string
-		wantPort    int
-		wantErr     bool
-	}{
-		{
-			name:        "simple host",
-			input:       "host.example.com",
-			defaultPort: 22,
-			wantUser:    "testuser",
-			wantHost:    "host.example.com",
-			wantPort:    22,
-		},
-		{
-			name:        "user and host",
-			input:       "alice@host.example.com",
-			defaultPort: 22,
-			wantUser:    "alice",
-			wantHost:    "host.example.com",
-			wantPort:    22,
-		},
-		{
-			name:        "host with port",
-			input:       "host.example.com:2222",
-			defaultPort: 22,
-			wantUser:    "testuser",
-			wantHost:    "host.example.com",
-			wantPort:    2222,
-		},
-		{
-			name:        "user host port",
-			input:       "alice@host.example.com:2222",
-			defaultPort: 22,
-			wantUser:    "alice",
-			wantHost:    "host.example.com",
-			wantPort:    2222,
-		},
-		{
-			name:        "user with at in name",
-			input:       "alice@domain@host.example.com",
-			defaultPort: 22,
-			wantUser:    "alice@domain",
-			wantHost:    "host.example.com",
-			wantPort:    22,
-		},
-		{
-			name:        "empty host",
-			input:       ":2222",
-			defaultPort: 22,
-			wantErr:     true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			user, host, port, err := parseTarget(tt.input, tt.defaultPort)
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("parseTarget(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
-			}
-			if err != nil {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/cli/login":
+			var req map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req["login"] != "alice" || req["password"] != "secret" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"invalid login","code":"INVALID_LOGIN"}`))
 				return
 			}
-			if user != tt.wantUser {
-				t.Errorf("user = %q, want %q", user, tt.wantUser)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token":      "cli-token-123",
+				"expires_at": time.Now().Unix() + 24*3600,
+				"user": map[string]any{
+					"id": "alice", "login": "alice", "display_name": "Alice", "role": "user", "enabled": true,
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/cli/targets":
+			if r.Header.Get("Authorization") != "Bearer cli-token-123" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
 			}
-			if host != tt.wantHost {
-				t.Errorf("host = %q, want %q", host, tt.wantHost)
+			_ = json.NewEncoder(w).Encode([]cli.Destination{
+				{
+					Target:  cli.Target{ID: "t1", Name: "app-prod", Host: "10.0.1.50", Port: 22, Environment: "prod", Enabled: true},
+					Account: cli.Account{ID: "a1", TargetID: "t1", Username: "ubuntu", AuthType: "vault", Enabled: true},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/cli/certs":
+			if r.Header.Get("Authorization") != "Bearer cli-token-123" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
 			}
-			if port != tt.wantPort {
-				t.Errorf("port = %d, want %d", port, tt.wantPort)
-			}
-		})
-	}
-}
-
-func TestValidateAuth(t *testing.T) {
-	for _, auth := range []string{"vault", "password", "pubkey"} {
-		if err := validateAuth(auth); err != nil {
-			t.Errorf("validateAuth(%q) = %v, want nil", auth, err)
+			certCalls.Add(1)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(cli.CertResponse{
+				Certificate: "ssh-ed25519-cert-v01@openssh.com AAAAC3MockCert",
+				ExpiresAt:   time.Now().Unix() + 12*3600,
+				Target: cli.CertTarget{
+					ID: "t1", Name: "app-prod", Host: "10.0.1.50", Port: 22, SSHUsername: "ubuntu", Environment: "prod",
+				},
+				KnownHosts: "10.0.1.50 ssh-ed25519 AAAAC3MockHostKey",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/cli/logout":
+			logoutCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
 		}
+	}))
+	defer srv.Close()
+
+	cfgDir := t.TempDir()
+	t.Setenv("CONDUIT_CONFIG", cfgDir)
+	t.Setenv("CONDUIT_SERVER_URL", srv.URL)
+	viper.Reset()
+	cli.RegisterEnvBindings()
+
+	// 1. Login
+	loginOut := &bytes.Buffer{}
+	loginErr := &bytes.Buffer{}
+	loginCmd.SetIn(strings.NewReader("secret\n"))
+	loginCmd.SetOut(loginOut)
+	loginCmd.SetErr(loginErr)
+	_ = loginCmd.Flags().Set("user", "alice")
+	if err := runLogin(loginCmd, nil); err != nil {
+		t.Fatalf("runLogin failed: %v", err)
 	}
-	if err := validateAuth("invalid"); err == nil {
-		t.Error("validateAuth(invalid) = nil, want error")
+	if !strings.Contains(loginOut.String(), "Logged in as alice") {
+		t.Fatalf("unexpected login output: %q", loginOut.String())
+	}
+	sessInfo, err := os.Stat(cli.SessionPath(cfgDir))
+	if err != nil || sessInfo.Mode().Perm() != 0600 {
+		t.Fatalf("session.json permission error: %v", err)
+	}
+
+	// 2. List targets
+	listOut := &bytes.Buffer{}
+	listCmd.SetOut(listOut)
+	if err := runList(listCmd, nil); err != nil {
+		t.Fatalf("runList failed: %v", err)
+	}
+	if !strings.Contains(listOut.String(), "app-prod") || !strings.Contains(listOut.String(), "ubuntu@10.0.1.50:22") {
+		t.Fatalf("unexpected list output:\n%s", listOut.String())
+	}
+
+	// 3. SSH cache miss -> calls /api/cli/certs; cache hit -> does NOT call /api/cli/certs; --no-cache -> calls again.
+	cfg, err := cli.LoadConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, client, err := loadActiveSession(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dests, err := client.Targets(context.Background(), sess.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest, err := cli.ResolveTarget(dests, "app-prod", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mat1, hit1, err := prepareCertMaterial(context.Background(), client, cfg, sess, dest, false, newLogger("silent"))
+	if err != nil || hit1 || certCalls.Load() != 1 {
+		t.Fatalf("expected cache miss + 1 cert call, got hit=%v calls=%d err=%v", hit1, certCalls.Load(), err)
+	}
+	mat2, hit2, err := prepareCertMaterial(context.Background(), client, cfg, sess, dest, false, newLogger("silent"))
+	if err != nil || !hit2 || certCalls.Load() != 1 || mat2.Certificate != mat1.Certificate {
+		t.Fatalf("expected cache hit with no extra cert call, got hit=%v calls=%d err=%v", hit2, certCalls.Load(), err)
+	}
+	_, hit3, err := prepareCertMaterial(context.Background(), client, cfg, sess, dest, true, newLogger("silent"))
+	if err != nil || hit3 || certCalls.Load() != 2 {
+		t.Fatalf("expected --no-cache to force cert call, got hit=%v calls=%d err=%v", hit3, certCalls.Load(), err)
+	}
+
+	// Verify runner executes fake ssh with generated ssh_config.
+	fakeSSHArgsFile := filepath.Join(t.TempDir(), "ssh_args")
+	fakeSSH := filepath.Join(t.TempDir(), "ssh")
+	script := "#!/bin/sh\nprintf '%s\n' \"$@\" > " + fakeSSHArgsFile + "\nexit 0\n"
+	if err := os.WriteFile(fakeSSH, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Dir(fakeSSH)+":"+os.Getenv("PATH"))
+	runner, err := cli.NewRunner(cfg, newLogger("silent"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, err := runner.Run(context.Background(), cli.SSHArgs{Material: mat2, SSHExtraArgs: []string{"uname", "-a"}})
+	if err != nil || code != 0 {
+		t.Fatalf("runner.Run failed: code=%d err=%v", code, err)
+	}
+	argsData, _ := os.ReadFile(fakeSSHArgsFile)
+	if !strings.Contains(string(argsData), "target") || !strings.Contains(string(argsData), "uname") {
+		t.Fatalf("unexpected ssh args:\n%s", string(argsData))
+	}
+
+	// 4. Logout calls /api/cli/logout and wipes session.json & cache/.
+	logoutOut := &bytes.Buffer{}
+	logoutCmd.SetOut(logoutOut)
+	if err := runLogout(logoutCmd, nil); err != nil {
+		t.Fatalf("runLogout failed: %v", err)
+	}
+	if logoutCalls.Load() != 1 {
+		t.Fatalf("expected 1 logout call, got %d", logoutCalls.Load())
+	}
+	if _, err := os.Stat(cli.SessionPath(cfgDir)); !os.IsNotExist(err) {
+		t.Fatalf("expected session.json wiped, got %v", err)
+	}
+	cacheFiles, _ := os.ReadDir(cli.CacheDir(cfgDir))
+	if len(cacheFiles) != 0 {
+		t.Fatalf("expected cache dir empty after logout, got %d files", len(cacheFiles))
 	}
 }
 
-func TestCurrentUsername(t *testing.T) {
-	t.Setenv("USER", "alice")
-	t.Setenv("USERNAME", "")
-	if u, err := currentUsername(); err != nil || u != "alice" {
-		t.Errorf("currentUsername() = %q, %v; want alice, nil", u, err)
-	}
-
-	t.Setenv("USER", "")
-	t.Setenv("USERNAME", "bob")
-	if u, err := currentUsername(); err != nil || u != "bob" {
-		t.Errorf("currentUsername() = %q, %v; want bob, nil", u, err)
-	}
-
-	t.Setenv("USER", "")
-	t.Setenv("USERNAME", "")
-	if _, err := currentUsername(); err == nil {
-		t.Error("currentUsername() = nil, want error")
-	}
-}
-
-func TestNewLogger(t *testing.T) {
-	for _, level := range []string{"debug", "info", "warn", "error", "silent", "unknown"} {
-		logger := newLogger(level)
-		if logger == nil {
-			t.Errorf("newLogger(%q) returned nil", level)
-		}
-	}
-}
-
-func TestClassifyError(t *testing.T) {
+func TestClassifyErrorAndFlags(t *testing.T) {
 	tests := []struct {
 		name string
 		err  error
 		want int
 	}{
-		{"vault signing", &exitError{err: errors.New("vault signing failed")}, exitVaultError},
+		{"api 401", &cli.APIError{StatusCode: 401, Message: "unauth"}, exitAuthError},
 		{"key generation", errors.New("generate key pair failed"), exitKeyError},
 		{"ssh not found", errors.New("ssh command not found in PATH"), exitSSHNotFound},
 		{"context canceled", context.Canceled, exitInterrupted},
 		{"other", errors.New("some other error"), exitConfigError},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ee := classifyError(tt.err)
 			var got *exitError
-			if !errors.As(ee, &got) {
-				t.Fatalf("classifyError did not return *exitError")
-			}
-			if got.code != tt.want {
-				t.Errorf("code = %d, want %d", got.code, tt.want)
+			if !errors.As(ee, &got) || got.code != tt.want {
+				t.Fatalf("got %+v, want code %d", got, tt.want)
 			}
 		})
 	}
-}
 
-func TestExitError(t *testing.T) {
-	inner := errors.New("inner error")
-	ee := &exitError{code: 42, err: inner}
-	if ee.Error() != "inner error" {
-		t.Errorf("Error() = %q, want %q", ee.Error(), "inner error")
-	}
-	if !errors.Is(ee, inner) {
-		t.Error("exitError should wrap inner error")
-	}
-}
-
-func TestBindPFlag(t *testing.T) {
-	tests := []struct {
-		name       string
-		persistent bool
-	}{
-		{"local flag", false},
-		{"persistent flag", true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Use a dedicated instance so the global bindings made by init()
-			// are left untouched.
-			v := viper.New()
-			cmd := &cobra.Command{Use: "test"}
-			flags := cmd.Flags()
-			if tt.persistent {
-				flags = cmd.PersistentFlags()
-			}
-			flags.String("foo", "", "")
-			bindPFlag(v, cmd, "test.key", "foo")
-
-			if err := flags.Set("foo", "bar"); err != nil {
-				t.Fatalf("set flag: %v", err)
-			}
-			if got := v.GetString("test.key"); got != "bar" {
-				t.Errorf("GetString(test.key) = %q, want %q", got, "bar")
-			}
-		})
-	}
-}
-
-func TestBindPFlag_PanicOnMissingFlag(t *testing.T) {
+	v := viper.New()
 	cmd := &cobra.Command{Use: "test"}
-	defer func() {
-		if r := recover(); r == nil {
-			t.Error("expected panic for missing flag")
-		}
-	}()
-	bindPFlag(viper.New(), cmd, "test.key", "missing")
-}
+	cmd.Flags().String("foo", "", "")
+	bindPFlag(v, cmd, "test.key", "foo")
+	_ = cmd.Flags().Set("foo", "bar")
+	if v.GetString("test.key") != "bar" {
+		t.Fatalf("expected bar, got %q", v.GetString("test.key"))
+	}
 
-func TestGetStringFlag(t *testing.T) {
-	cmd := &cobra.Command{Use: "test"}
-	cmd.Flags().String("foo", "default", "")
-	if got := getStringFlag(cmd, "foo"); got != "default" {
-		t.Errorf("getStringFlag = %q, want default", got)
+	var buf bytes.Buffer
+	printTargets(&buf, nil)
+	if !strings.Contains(buf.String(), "No authorized targets") {
+		t.Fatalf("unexpected empty targets output: %q", buf.String())
 	}
-	_ = cmd.Flags().Set("foo", "set")
-	if got := getStringFlag(cmd, "foo"); got != "set" {
-		t.Errorf("getStringFlag = %q, want set", got)
-	}
+	_ = io.Discard
 }

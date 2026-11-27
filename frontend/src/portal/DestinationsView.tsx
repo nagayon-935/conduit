@@ -6,35 +6,27 @@ export function DestinationsView({
   destinations,
   loading,
   error,
-  favorites,
   recentLogs,
   sessions,
-  onToggleFavorite,
+  connectingAccountId = null,
   onConnect,
   onOpenSession,
 }: {
   destinations: Destination[];
   loading: boolean;
   error: string;
-  favorites: string[];
   recentLogs: Log[];
   sessions: Session[];
-  onToggleFavorite: (accountId: string) => void;
+  connectingAccountId?: string | null;
   onConnect: (destination: Destination) => void;
   onOpenSession: (session: Session) => void;
 }) {
   const [query, setQuery] = useState("");
-  const filtered = destinations
-    .filter((d) =>
-      `${d.target.name} ${d.target.host} ${d.target.environment} ${d.account.ssh_username}`
-        .toLowerCase()
-        .includes(query.toLowerCase()),
-    )
-    .sort(
-      (a, b) =>
-        Number(favorites.includes(b.account.id)) -
-        Number(favorites.includes(a.account.id)),
-    );
+  const filtered = destinations.filter((d) =>
+    `${d.target.name} ${d.target.host} ${d.target.environment} ${d.account.ssh_username}`
+      .toLowerCase()
+      .includes(query.toLowerCase()),
+  );
 
   return (
     <section>
@@ -70,12 +62,6 @@ export function DestinationsView({
                 >
                   {d.target.environment || "環境未設定"}
                 </span>
-                <button
-                  aria-label={`${d.target.name} をお気に入り${favorites.includes(d.account.id) ? "から外す" : "に追加"}`}
-                  onClick={() => onToggleFavorite(d.account.id)}
-                >
-                  {favorites.includes(d.account.id) ? "★" : "☆"}
-                </button>
               </div>
               <h2>{d.target.name}</h2>
               <p>
@@ -85,7 +71,12 @@ export function DestinationsView({
                 {d.account.auth_type}
                 {d.jump_target && ` · ${d.jump_target.name} 経由`}
               </p>
-              <button onClick={() => onConnect(d)}>接続</button>
+              <button
+                disabled={connectingAccountId === d.account.id}
+                onClick={() => onConnect(d)}
+              >
+                {connectingAccountId === d.account.id ? "接続中…" : "接続"}
+              </button>
             </article>
           ))}
         </div>

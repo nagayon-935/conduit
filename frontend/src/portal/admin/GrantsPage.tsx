@@ -64,12 +64,14 @@ export function GrantsPage() {
         <Field label="SSH アカウント">
           <select required value={aid} onChange={(e) => setAid(e.target.value)}>
             <option value="">選択してください</option>
-            {all.accounts.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.ssh_username}@
-                {targets.data.find((t) => t.id === a.target_id)?.name}
-              </option>
-            ))}
+            {all.accounts
+              .filter((a) => a.auth_type === "vault")
+              .map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.ssh_username}@
+                  {targets.data.find((t) => t.id === a.target_id)?.name}
+                </option>
+              ))}
           </select>
         </Field>
         <Toggle

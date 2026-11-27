@@ -1,9 +1,3 @@
-// ── LocalStorage keys ────────────────────────────────────────────────────
-export const STORAGE_KEYS = {
-  LAYOUT: "conduit-layout",
-  FONT_SIZE: "conduit-fontSize",
-} as const;
-
 // ── Terminal ─────────────────────────────────────────────────────────────
 export const FONT_SIZE_MIN = 8;
 export const FONT_SIZE_MAX = 32;

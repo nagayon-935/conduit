@@ -138,31 +138,6 @@
   flex-shrink: 0;
 }
 
-/* Theme selector */
-.theme-select {
-  background: #1a1b26;
-  border: 1px solid #414868;
-  border-radius: 6px;
-  color: #a9b1d6;
-  font-size: 13px;
-  font-weight: 500;
-  padding: 6px 10px;
-  cursor: pointer;
-  outline: none;
-  transition: border-color 0.15s ease, color 0.15s ease;
-  white-space: nowrap;
-}
-
-.theme-select:hover {
-  border-color: #7aa2f7;
-  color: #c0caf5;
-}
-
-.theme-select:focus {
-  border-color: #7aa2f7;
-  color: #c0caf5;
-}
-
 /* Disconnect button — 常に赤、ホバーで塗りつぶし強調 */
 .disconnect-btn {
   flex-shrink: 0;

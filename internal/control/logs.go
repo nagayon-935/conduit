@@ -6,7 +6,10 @@ import (
 )
 
 func (s *Store) AddLog(l Log) error {
-	_, err := s.DB.Exec("INSERT INTO ssh_session_records VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", l.ID, l.Owner, l.AccountID, l.SessionID, l.Host, l.Port, l.Username, l.Started, l.Ended, l.Error, l.Reason, l.Path)
+	if l.Source == "" {
+		l.Source = "web"
+	}
+	_, err := s.DB.Exec("INSERT INTO ssh_session_records(id,owner,account,session,host,port,username,started,ended,error,reason,path,source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", l.ID, l.Owner, l.AccountID, l.SessionID, l.Host, l.Port, l.Username, l.Started, l.Ended, l.Error, l.Reason, l.Path, l.Source)
 	return err
 }
 
@@ -17,15 +20,19 @@ func (s *Store) EndLog(id, reason string) error {
 
 func scanLog(r interface{ Scan(...any) error }) (Log, error) {
 	var l Log
-	var owner, acct, sess sql.NullString
-	err := r.Scan(&l.ID, &owner, &acct, &sess, &l.Host, &l.Port, &l.Username, &l.Started, &l.Ended, &l.Error, &l.Reason, &l.Path)
+	var owner, acct, sess, source sql.NullString
+	err := r.Scan(&l.ID, &owner, &acct, &sess, &l.Host, &l.Port, &l.Username, &l.Started, &l.Ended, &l.Error, &l.Reason, &l.Path, &source)
 	l.Owner, l.AccountID, l.SessionID = owner.String, acct.String, sess.String
+	l.Source = source.String
+	if l.Source == "" {
+		l.Source = "web"
+	}
 	l.Recording = l.Path != ""
 	return l, err
 }
 
 func (s *Store) Log(id, owner string) (Log, error) {
-	q := "SELECT * FROM ssh_session_records WHERE id=?"
+	q := "SELECT id,owner,account,session,host,port,username,started,ended,error,reason,path,source FROM ssh_session_records WHERE id=?"
 	args := []any{id}
 	if owner != "" {
 		q += " AND owner=?"
@@ -35,7 +42,7 @@ func (s *Store) Log(id, owner string) (Log, error) {
 }
 
 func (s *Store) Logs(owner, cursor string) ([]Log, error) {
-	q := "SELECT * FROM ssh_session_records WHERE 1=1"
+	q := "SELECT id,owner,account,session,host,port,username,started,ended,error,reason,path,source FROM ssh_session_records WHERE 1=1"
 	args := []any{}
 	if owner != "" {
 		q += " AND owner=?"

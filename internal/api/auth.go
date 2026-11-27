@@ -142,6 +142,58 @@ func (h *Handler) csrf(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{Name: "conduit_login_csrf", Value: t, Path: "/", Secure: !h.config.DevHTTP, HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 600})
 	writeJSON(w, 200, map[string]string{"csrf_token": t})
 }
+func (h *Handler) checkLoginRateLimit(w http.ResponseWriter, r *http.Request, login string) ([]string, string, bool) {
+	ip := h.clientIP(r)
+	loginKey := "login:" + control.Normalize(login)
+	keys := []string{"ip:" + ip, loginKey}
+	h.access.Lock()
+	defer h.access.Unlock()
+	now := time.Now()
+	for k, v := range h.limits {
+		if now.After(v.Until) {
+			delete(h.limits, k)
+		}
+	}
+	for _, k := range keys {
+		v := h.limits[k]
+		max := 10
+		if strings.HasPrefix(k, "ip:") {
+			max = 60
+		}
+		if v.Count >= max {
+			apiError(w, 429, "しばらく待ってからお試しください", "RATE_LIMITED")
+			return nil, "", false
+		}
+	}
+	return keys, loginKey, true
+}
+
+func (h *Handler) authenticateUserLocked(w http.ResponseWriter, r *http.Request, login, password string) (control.User, bool) {
+	keys, loginKey, ok := h.checkLoginRateLimit(w, r, login)
+	if !ok {
+		return control.User{}, false
+	}
+	u, e := h.control.Authenticate(login, password)
+	if e != nil {
+		if errors.Is(e, control.ErrCredentials) {
+			h.recordFailedLogin(keys)
+			apiError(w, 401, "ログイン名またはパスワードが違います", "INVALID_LOGIN")
+		} else {
+			unavailable(w, e)
+		}
+		return control.User{}, false
+	}
+	h.access.Lock()
+	current, e := h.control.User(u.ID)
+	if e != nil || !current.Enabled || current.Version != u.Version {
+		h.access.Unlock()
+		apiError(w, 401, "ログインし直してください", "INVALID_LOGIN")
+		return control.User{}, false
+	}
+	delete(h.limits, loginKey)
+	return current, true
+}
+
 func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if h.control == nil {
@@ -160,47 +212,11 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	ip := h.clientIP(r)
-	loginKey := "login:" + control.Normalize(req.Login)
-	keys := []string{"ip:" + ip, loginKey}
-	h.access.Lock()
-	now := time.Now()
-	for k, v := range h.limits {
-		if now.After(v.Until) {
-			delete(h.limits, k)
-		}
-	}
-	for _, k := range keys {
-		v := h.limits[k]
-		max := 10
-		if strings.HasPrefix(k, "ip:") {
-			max = 60
-		}
-		if v.Count >= max {
-			h.access.Unlock()
-			apiError(w, 429, "しばらく待ってからお試しください", "RATE_LIMITED")
-			return
-		}
-	}
-	h.access.Unlock()
-	u, e := h.control.Authenticate(req.Login, req.Password)
-	if e != nil {
-		if errors.Is(e, control.ErrCredentials) {
-			h.recordFailedLogin(keys)
-			apiError(w, 401, "ログイン名またはパスワードが違います", "INVALID_LOGIN")
-		} else {
-			unavailable(w, e)
-		}
+	u, ok := h.authenticateUserLocked(w, r, req.Login, req.Password)
+	if !ok {
 		return
 	}
-	h.access.Lock()
 	defer h.access.Unlock()
-	current, e := h.control.User(u.ID)
-	if e != nil || !current.Enabled || current.Version != u.Version {
-		apiError(w, 401, "ログインし直してください", "INVALID_LOGIN")
-		return
-	}
-	delete(h.limits, loginKey)
 	if old, e := r.Cookie(h.cookieName()); e == nil {
 		hash := control.TokenHash(old.Value)
 		if e = h.control.Revoke(hash); e != nil {
@@ -340,6 +356,10 @@ func (h *Handler) secureRoutes() http.Handler {
 	mux.HandleFunc("GET /healthz", h.handleHealth)
 	mux.HandleFunc("GET /api/auth/csrf", h.csrf)
 	mux.HandleFunc("POST /api/auth/login", h.login)
+	mux.HandleFunc("POST /api/cli/login", h.cliLogin)
+	mux.HandleFunc("POST /api/cli/logout", h.requireCLI(h.cliLogout))
+	mux.HandleFunc("GET /api/cli/targets", h.requireCLI(h.appTargets))
+	mux.HandleFunc("POST /api/cli/certs", h.requireCLI(h.cliIssueCert))
 	userRoutes := map[string]http.HandlerFunc{
 		"GET /api/auth/me":                             h.me,
 		"POST /api/auth/logout":                        h.logout,
@@ -358,8 +378,6 @@ func (h *Handler) secureRoutes() http.Handler {
 		"POST /api/app/shared/{share}/ws-ticket":       h.issueTicket,
 		"GET /api/app/logs":                            h.appLogs,
 		"GET /api/app/recordings/{id}":                 h.appRecording,
-		"GET /api/app/preferences":                     h.preferences,
-		"PATCH /api/app/preferences":                   h.preferences,
 		"GET /ws":                                      h.secureTerminal,
 	}
 	for pattern, fn := range userRoutes {

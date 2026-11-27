@@ -201,7 +201,7 @@ type testServer struct {
 
 func buildTestServer(t *testing.T, vaultURL string) *testServer {
 	t.Helper()
-	cfg := &config.Config{DevHTTP: true, AllowedCIDRs: []string{"127.0.0.0/8"}, VaultAddr: vaultURL, VaultToken: "test-token", VaultSSHMount: "ssh", VaultSSHRole: "conduit-role", GracePeriod: 15 * time.Minute, SessionGCInterval: time.Minute}
+	cfg := &config.Config{DevHTTP: true, AllowedCIDRs: []string{"127.0.0.0/8"}, VaultAddr: vaultURL, VaultToken: "test-token", VaultSSHMount: "ssh", VaultSSHRole: "conduit-role", GracePeriod: 5 * time.Minute, SessionGCInterval: time.Minute}
 	vc, err := vaultpkg.NewClient(cfg.VaultAddr, cfg.VaultToken.Value(), cfg.VaultSSHMount, cfg.VaultSSHRole)
 	if err != nil {
 		t.Fatal(err)

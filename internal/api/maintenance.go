@@ -148,7 +148,7 @@ func (h *Handler) retainExpiredRecords(p control.Policy, now time.Time, base str
 	if _, e = h.control.DB.Exec("DELETE FROM audit_events WHERE at<?", now.Add(-time.Duration(p.AuditDays)*24*time.Hour).Unix()); e != nil {
 		return e
 	}
-	if _, e = h.control.DB.Exec("DELETE FROM login_sessions WHERE created<? OR active<?", now.Unix()-int64(p.LoginHours)*3600, now.Unix()-int64(p.LoginIdleMinutes)*60); e != nil {
+	if _, e = h.control.DB.Exec("DELETE FROM login_sessions WHERE (kind='web' AND (created<? OR active<?)) OR (kind='cli' AND created<?)", now.Unix()-int64(p.LoginHours)*3600, now.Unix()-int64(p.LoginIdleMinutes)*60, now.Unix()-24*3600); e != nil {
 		return e
 	}
 	raw, e := h.control.Objects("share", "")

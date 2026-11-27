@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiFetch, mutate } from "../api/fetch";
 import type {
   Destination,
@@ -6,58 +6,38 @@ import type {
   Session,
   SharedSession,
   SessionTab,
-  LayoutType,
 } from "../portalTypes";
 import { TerminalPool } from "../components/TerminalPool";
 import { TabBar } from "../components/TabBar";
-import { useSplitLayout } from "../hooks/useSplitLayout";
 import { Dialog, ErrorMessage, useData } from "./common";
 import { ConnectDialog } from "./ConnectDialog";
 import { DestinationsView } from "./DestinationsView";
 import { UserSessionsView } from "./UserSessionsView";
-import { PreferencesView } from "./PreferencesView";
-import { useTerminalPreferences } from "./TerminalPreferences";
 
 interface StoredWorkspace {
   ids: { id: string; share?: string }[];
   active: string | null;
-  type: LayoutType;
-  paneIds: (string | null)[];
-  ratioV: number;
-  ratioH: number;
 }
 function readWorkspace(uid: string): StoredWorkspace {
   const empty: StoredWorkspace = {
     ids: [],
     active: null,
-    type: "1",
-    paneIds: [null, null, null, null],
-    ratioV: 0.5,
-    ratioH: 0.5,
   };
   try {
     const data = JSON.parse(
       localStorage.getItem(`conduit:workspace:${uid}`) ?? "null",
     ) as StoredWorkspace | null;
-    if (
-      !data ||
-      !Array.isArray(data.ids) ||
-      !Array.isArray(data.paneIds) ||
-      !["1", "2v", "2h", "4"].includes(data.type)
-    )
-      return empty;
+    if (!data || !Array.isArray(data.ids)) return empty;
     return {
-      ...empty,
-      ...data,
       ids: data.ids
         .slice(0, 32)
         .filter(
           (x) =>
+            x &&
             typeof x.id === "string" &&
             (!x.share || typeof x.share === "string"),
         ),
-      ratioV: Math.max(0.2, Math.min(0.8, data.ratioV || 0.5)),
-      ratioH: Math.max(0.2, Math.min(0.8, data.ratioH || 0.5)),
+      active: typeof data.active === "string" ? data.active : null,
     };
   } catch {
     return empty;
@@ -94,7 +74,6 @@ export function Workspace({
   const destinations = useData<Destination[]>("/api/app/targets", []);
   const sessions = useData<Session[]>("/api/app/sessions", []);
   const recent = useData<{ items: Log[] }>("/api/app/logs", { items: [] });
-  const prefs = useTerminalPreferences();
   const [stored] = useState(() => readWorkspace(uid));
   const [tabs, setTabs] = useState<SessionTab[]>([]);
   const tabsRef = useRef<SessionTab[]>(tabs);
@@ -103,14 +82,15 @@ export function Workspace({
   const [restored, setRestored] = useState(false);
   const [error, setError] = useState("");
   const [connecting, setConnecting] = useState<Destination | null>(null);
+  const [connectingId, setConnectingId] = useState<string | null>(null);
+  const connectRequestRef = useRef<AbortController | null>(null);
   const [ending, setEnding] = useState<Session | null>(null);
   const [busy, setBusy] = useState(false);
-  const orderedIds = useMemo(() => tabs.map((t) => t.id), [tabs]);
-  const layout = useSplitLayout(
-    orderedIds,
-    active,
-    stored,
-    page === "workspace" && !suspended,
+  useEffect(
+    () => () => {
+      connectRequestRef.current?.abort();
+    },
+    [],
   );
   const wasSuspended = useRef(suspended);
   useEffect(() => {
@@ -122,7 +102,6 @@ export function Workspace({
       wasSuspended.current = false;
       sessions.refresh();
       destinations.refresh();
-      prefs.refresh();
     }
     const interval = setInterval(sessions.refresh, 10000);
     return () => clearInterval(interval);
@@ -193,26 +172,13 @@ export function Workspace({
     const saved: StoredWorkspace = {
       ids: tabs.map((t) => ({ id: t.id, share: t.shareToken })),
       active,
-      type: layout.layoutType,
-      paneIds: layout.paneTabIds,
-      ratioV: layout.splitRatioV,
-      ratioH: layout.splitRatioH,
     };
     try {
       localStorage.setItem(`conduit:workspace:${uid}`, JSON.stringify(saved));
     } catch {
       /* storage may be disabled */
     }
-  }, [
-    uid,
-    restored,
-    tabs,
-    active,
-    layout.layoutType,
-    layout.paneTabIds,
-    layout.splitRatioV,
-    layout.splitRatioH,
-  ]);
+  }, [uid, restored, tabs, active]);
   const openTab = (value: SessionTab) => {
     setTabs((prev) => {
       const next = prev.some((t) => t.id === value.id)
@@ -222,7 +188,6 @@ export function Workspace({
       return next;
     });
     setActive(value.id);
-    layout.fillEmptyPane(value.id);
     navigate("/app/workspace");
   };
   const openSession = (s: Session) => {
@@ -273,7 +238,6 @@ export function Workspace({
   }, [sessions.data]);
   const selectTab = (id: string) => {
     setActive(id);
-    layout.selectPaneTab(id);
   };
   const closeTab = (id: string) => {
     const remaining = tabsRef.current.filter((t) => t.id !== id);
@@ -282,8 +246,39 @@ export function Workspace({
     setActive((current) =>
       current === id ? (remaining[0]?.id ?? null) : current,
     );
-    layout.releasePane(id);
     sessions.refresh();
+  };
+  const handleConnect = (d: Destination) => {
+    const needsDialog =
+      d.jump_account?.auth_type === "pubkey" ||
+      /prod|本番/i.test(d.target.environment);
+    if (needsDialog) {
+      setError("");
+      setConnecting(d);
+      return;
+    }
+    if (connectingId) return;
+    setError("");
+    setConnectingId(d.account.id);
+    const request = new AbortController();
+    connectRequestRef.current = request;
+    void apiFetch<Session>("/api/app/sessions", {
+      method: "POST",
+      body: JSON.stringify({ target_account_id: d.account.id }),
+      signal: request.signal,
+    })
+      .then((s) => {
+        if (request.signal.aborted) return;
+        sessions.refresh();
+        recent.refresh();
+        openTab(tab(s, d));
+      })
+      .catch((e) => {
+        if (!request.signal.aborted) setError((e as Error).message);
+      })
+      .finally(() => {
+        if (!request.signal.aborted) setConnectingId(null);
+      });
   };
   const terminalVisible = page === "workspace" || !!sharedId;
   return (
@@ -298,9 +293,6 @@ export function Workspace({
           onSelect={selectTab}
           onClose={closeTab}
           onNew={() => navigate("/app")}
-          layoutType={layout.layoutType}
-          paneTabIds={layout.paneTabIds}
-          onLayoutChange={layout.switchLayout}
           onReorder={(from, to) =>
             setTabs((prev) => {
               const values = [...prev];
@@ -323,32 +315,19 @@ export function Workspace({
         <TerminalPool
           tabs={tabs}
           visible={terminalVisible && !suspended}
-          layoutType={layout.layoutType}
-          paneTabIds={layout.paneTabIds}
           activeTabId={active}
-          splitRatioV={layout.splitRatioV}
-          splitRatioH={layout.splitRatioH}
           onCloseTab={closeTab}
-          onDividerVMouseDown={layout.onDividerVMouseDown}
-          onDividerHMouseDown={layout.onDividerHMouseDown}
-          onResetRatioV={layout.resetRatioV}
-          onResetRatioH={layout.resetRatioH}
         />
       </div>
       {page === "home" && !sharedId && (
         <DestinationsView
           destinations={destinations.data}
           loading={destinations.loading}
-          error={error || destinations.error || prefs.error}
-          favorites={prefs.favorites}
+          error={error || destinations.error}
           recentLogs={recent.data.items}
           sessions={sessions.data}
-          onToggleFavorite={(id) => {
-            void prefs.toggleFavorite(id).catch((e) => {
-              setError((e as Error).message);
-            });
-          }}
-          onConnect={setConnecting}
+          connectingAccountId={connectingId}
+          onConnect={handleConnect}
           onOpenSession={openSession}
         />
       )}
@@ -361,7 +340,6 @@ export function Workspace({
           onEndSession={setEnding}
         />
       )}
-      {page === "preferences" && <PreferencesView error={error} />}
       {connecting && (
         <ConnectDialog
           destination={connecting}

@@ -31,7 +31,7 @@ func (h *Handler) account(uid, id string, view bool) (control.Account, control.T
 	if e != nil || (!view && !g.Connect) || (view && !g.View) {
 		return a, t, errors.New("no grant")
 	}
-	if e = h.control.Get("account", id, &a); e != nil || !a.Enabled {
+	if e = h.control.Get("account", id, &a); e != nil || !a.Enabled || a.AuthType != "vault" {
 		return a, t, errors.New("account unavailable")
 	}
 	if e = h.control.Get("target", a.TargetID, &t); e != nil || !t.Enabled {
@@ -252,6 +252,10 @@ func (h *Handler) adminGrants(w http.ResponseWriter, r *http.Request) {
 	}
 	if h.control.Get("account", aid, &a) != nil {
 		missing(w)
+		return
+	}
+	if r.Method == "PUT" && a.AuthType != "vault" {
+		invalid(w, errors.New("pubkey accounts can only be used as jump hosts"))
 		return
 	}
 	var e error

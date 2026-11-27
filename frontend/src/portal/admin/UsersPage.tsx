@@ -11,9 +11,19 @@ import {
   useData,
 } from "../common";
 
+interface UserPasswordResponse extends User {
+  temporary_password?: string;
+}
+
+interface IssuedPassword {
+  login: string;
+  password: string;
+}
+
 export function UsersPage() {
   const list = useData<User[]>("/api/admin/users", []);
   const [editing, setEditing] = useState<User | null>(null);
+  const [issued, setIssued] = useState<IssuedPassword | null>(null);
   return (
     <section>
       <h1>ユーザー管理</h1>
@@ -74,13 +84,56 @@ export function UsersPage() {
           key={editing.id}
           value={editing}
           onClose={() => setEditing(null)}
-          onSaved={() => {
+          onSaved={(issuedPassword) => {
             list.refresh();
             setEditing(null);
+            if (issuedPassword) setIssued(issuedPassword);
           }}
         />
       )}
+      {issued && (
+        <IssuedPasswordDialog
+          issued={issued}
+          onClose={() => setIssued(null)}
+        />
+      )}
     </section>
+  );
+}
+
+function IssuedPasswordDialog({
+  issued,
+  onClose,
+}: {
+  issued: IssuedPassword;
+  onClose: () => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <Dialog title="一時パスワードを発行しました" onClose={onClose}>
+      <p>
+        ユーザー <strong>{issued.login}</strong> の一時パスワードです。
+        このダイアログを閉じると再表示できません。初回ログイン時にパスワード変更が必要です。
+      </p>
+      <Field label="一時パスワード">
+        <input type="text" readOnly value={issued.password} />
+      </Field>
+      <div style={{ display: "flex", gap: "8px", marginTop: "12px" }}>
+        <button
+          type="button"
+          onClick={() => {
+            void navigator.clipboard
+              ?.writeText(issued.password)
+              .then(() => setCopied(true));
+          }}
+        >
+          {copied ? "コピーしました" : "コピー"}
+        </button>
+        <button type="button" onClick={onClose}>
+          閉じる
+        </button>
+      </div>
+    </Dialog>
   );
 }
 
@@ -91,10 +144,9 @@ function UserEditor({
 }: {
   value: User;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (issued?: IssuedPassword) => void;
 }) {
   const [u, setUser] = useState(value);
-  const [password, setPassword] = useState("");
   const action = useAction();
   const payload = {
     display_name: u.display_name,
@@ -110,16 +162,24 @@ function UserEditor({
         onSubmit={(e) => {
           e.preventDefault();
           void action.run(async () => {
-            if (u.id)
+            if (u.id) {
               await mutate(`/api/admin/users/${u.id}`, payload, "PATCH");
-            else
-              await mutate("/api/admin/users", {
-                login: u.login,
-                display_name: u.display_name,
-                role: u.role,
-                password,
-              });
-            onSaved();
+              onSaved();
+            } else {
+              const res = await mutate<UserPasswordResponse>(
+                "/api/admin/users",
+                {
+                  login: u.login,
+                  display_name: u.display_name,
+                  role: u.role,
+                },
+              );
+              onSaved(
+                res.temporary_password
+                  ? { login: res.login, password: res.temporary_password }
+                  : undefined,
+              );
+            }
           });
         }}
       >
@@ -149,7 +209,7 @@ function UserEditor({
             <option value="admin">管理者</option>
           </select>
         </Field>
-        {u.id && (
+        {u.id ? (
           <>
             <Toggle
               label="有効"
@@ -161,21 +221,13 @@ function UserEditor({
               接続と共有も終了します。役割を変更すると、ログインし直す必要があります。
             </p>
           </>
-        )}
-        {!u.id && (
-          <Field label="初回パスワード（12 文字以上）">
-            <input
-              type="password"
-              minLength={12}
-              required
-              autoComplete="new-password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-            />
-          </Field>
+        ) : (
+          <p>
+            一時パスワードは自動で生成されます。作成後に表示されるパスワードを本人へ伝えてください。
+          </p>
         )}
         <Feedback action={action} />
-        <button disabled={action.busy}>保存</button>
+        <button disabled={action.busy}>{u.id ? "保存" : "作成してパスワード発行"}</button>
       </form>
       {u.id && (
         <form
@@ -183,30 +235,24 @@ function UserEditor({
           onSubmit={(e) => {
             e.preventDefault();
             void action.run(async () => {
-              await mutate(`/api/admin/users/${u.id}/reset-password`, {
-                password,
-              });
-              setPassword("");
-              onSaved();
+              const res = await mutate<UserPasswordResponse>(
+                `/api/admin/users/${u.id}/reset-password`,
+                {},
+              );
+              onSaved(
+                res.temporary_password
+                  ? { login: res.login, password: res.temporary_password }
+                  : undefined,
+              );
             });
           }}
         >
           <h3>パスワードをリセット</h3>
           <p>
-            すべてのログインと SSH
+            新しい一時パスワードを自動生成し、すべてのログインと SSH
             接続を終了します。次のログイン時に変更が必要です。
           </p>
-          <Field label="仮パスワード">
-            <input
-              type="password"
-              minLength={12}
-              required
-              autoComplete="new-password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-            />
-          </Field>
-          <button disabled={action.busy}>リセット</button>
+          <button disabled={action.busy}>一時パスワードを再発行</button>
         </form>
       )}
     </Dialog>

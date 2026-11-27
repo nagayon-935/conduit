@@ -57,8 +57,8 @@ func TestLoad_Defaults(t *testing.T) {
 	if cfg.VaultSSHMount != "ssh" {
 		t.Errorf("VaultSSHMount = %q, want %q", cfg.VaultSSHMount, "ssh")
 	}
-	if cfg.GracePeriod != 15*time.Minute {
-		t.Errorf("GracePeriod = %v, want %v", cfg.GracePeriod, 15*time.Minute)
+	if cfg.GracePeriod != 5*time.Minute {
+		t.Errorf("GracePeriod = %v, want %v", cfg.GracePeriod, 5*time.Minute)
 	}
 	if cfg.SessionGCInterval != 1*time.Minute {
 		t.Errorf("SessionGCInterval = %v, want %v", cfg.SessionGCInterval, time.Minute)

@@ -7,7 +7,7 @@
 1台の VM 上に Vault と Conduit（nginx + backend + frontend）をまとめて構築します。
 
 ```
-[ブラウザ]
+[ブラウザ] / [conduit-cli]
     ↓ HTTPS (443)
 [VM Ubuntu 24.04]
   nginx (TLS終端)
@@ -175,7 +175,7 @@ VAULT_TOKEN=<vault-init-prod.sh で発行されたトークン>
 VAULT_SSH_ROLE=conduit
 VAULT_SSH_MOUNT=ssh
 SERVER_PORT=8080
-GRACE_PERIOD=15m
+GRACE_PERIOD=5m
 SESSION_GC_INTERVAL=1m
 PUBLIC_URL=https://<VMのIPまたはホスト名>
 SSH_ALLOWED_CIDRS=192.168.1.0/24
@@ -221,9 +221,35 @@ docker compose -f docker-compose.prod.yml logs -f
 
 ## 接続方法
 
-ブラウザで設定した `PUBLIC_URL` を開き、Conduit 管理者アカウントでログインして初回パスワードを変更します。管理画面で接続先、SSH アカウント、利用者、権限を登録してください。ユーザー画面では許可された接続先を選択します。
+### Web ブラウザ
+
+ブラウザで設定した `PUBLIC_URL` を開き、Conduit 管理者アカウントでログインして初回パスワードを変更します。管理画面で接続先、SSH アカウント、利用者、権限を登録してください。ユーザー画面では許可された接続先を選択してワンクリックで接続します。
+
+### conduit-cli
+
+ローカル端末から `conduit-cli` で接続する場合は、まず Web ブラウザで初回パスワード変更を済ませたうえでログインします。自己署名 TLS 証明書を使用している環境では `--ca-cert`（または `CONDUIT_CA_CERT` / `config.yaml` の `server.ca_cert`）で証明書ファイルを指定してください：
+
+```bash
+conduit-cli login --server https://<VMのIPまたはホスト名> --ca-cert ./nginx/certs/server.crt -u <ログインID>
+conduit-cli list
+conduit-cli ssh <ターゲット名>
+```
+
+> ℹ️ `conduit-cli` 用の SSH 証明書は TTL=12h で発行・ローカルキャッシュされます。Vault トークンをクライアント端末へ配布する必要はありません。
 
 DB と録画には Compose の永続ボリュームを使用します。通常の `down` はデータを保持します。バックアップは backend を停止して DB と録画を合わせて取得してください。`down -v` は永続データを削除します。
+
+---
+
+## 緊急アクセス経路（Break-glass）の確保
+
+Conduit は SSH パスワード認証を廃止し、接続先の認証を Vault 発行の SSH 証明書に一本化しています。そのため、**Vault 自体が停止・Sealed 状態・トークン失効に陥ると、Conduit（Web・`conduit-cli` の新規発行）経由ではどのサーバーにも SSH 接続できなくなります**。
+
+障害復旧不能を防ぐため、運用ルールとして以下を必ず確保してください：
+
+1. **Vault ホスト（および最低 1 台の管理経路）への独立アクセス**: クラウドコンソール（AWS SSM / GCP Serial Console / Proxmox・VMware コンソール等）または Conduit 外で管理する緊急用（Break-glass）SSH 鍵を必ず維持してください。
+2. **接続先サーバーの `sshd_config` 設定**: 緊急用アカウントまたは管理者の緊急用公開鍵（`~/.ssh/authorized_keys`）を完全に塞がない構成にしておき、Vault 障害時に直接ログインして復旧作業を行える状態を保ってください。
+3. **Unseal Keys と Root Token の保管**: Vault を別管理の場所へ安全に保管し、再起動後の復旧手順を事前に確認しておいてください。
 
 ---
 

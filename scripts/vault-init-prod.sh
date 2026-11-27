@@ -92,13 +92,15 @@ docker exec -i -e VAULT_ADDR=http://127.0.0.1:8200 -e VAULT_TOKEN="${root_token}
 {
   "key_type": "ca",
   "allow_user_certificates": true,
+  "allow_user_key_ids": true,
   "allowed_users": "*",
   "default_user": "conduit",
   "ttl": "5m",
-  "max_ttl": "10m",
+  "max_ttl": "24h",
   "default_extensions": {
     "permit-pty": "",
-    "permit-user-rc": ""
+    "permit-user-rc": "",
+    "permit-port-forwarding": ""
   }
 }
 JSON

@@ -7,11 +7,29 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"math/big"
 	"strings"
 	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
 )
+
+const tempPasswordAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+const tempPasswordLength = 16
+
+// GenerateTempPassword creates a cryptographically random, unambiguous temporary password.
+func GenerateTempPassword() (string, error) {
+	max := big.NewInt(int64(len(tempPasswordAlphabet)))
+	out := make([]byte, tempPasswordLength)
+	for i := range out {
+		n, err := rand.Int(rand.Reader, max)
+		if err != nil {
+			return "", err
+		}
+		out[i] = tempPasswordAlphabet[n.Int64()]
+	}
+	return string(out), nil
+}
 
 func Random() string {
 	b := make([]byte, 32)

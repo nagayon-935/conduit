@@ -6,11 +6,17 @@ import (
 	"time"
 )
 
+// SignOptions configures optional parameters for SSH certificate signing.
+type SignOptions struct {
+	KeyID string
+	TTL   string
+}
+
 // VaultClient defines the interface for interacting with HashiCorp Vault's SSH secrets engine.
 type VaultClient interface {
 	// SignPublicKey signs the given OpenSSH public key for the specified user principal.
 	// It returns the signed certificate string in OpenSSH format.
-	SignPublicKey(ctx context.Context, publicKey string, validPrincipal string) (string, error)
+	SignPublicKey(ctx context.Context, publicKey string, validPrincipal string, opts SignOptions) (string, error)
 }
 
 // Client is a concrete implementation of VaultClient backed by the Vault HTTP API.

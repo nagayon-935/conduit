@@ -11,58 +11,44 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/nagayon-935/conduit/internal/sshconn"
-	"github.com/nagayon-935/conduit/internal/vault"
 	"golang.org/x/crypto/ssh"
 )
 
-// SSHArgs holds the parsed SSH connection arguments.
+// SSHArgs holds the resolved certificate material and options for running ssh.
 type SSHArgs struct {
-	User         string
-	Host         string
-	Port         int
-	AuthType     string
-	Identity     string
-	Passphrase   string
-	Jump         *JumpArgs
-	SSHExtraArgs []string
+	Material       *CertCache
+	JumpIdentity   string
+	JumpPassphrase string
+	SSHExtraArgs   []string
 }
 
-// JumpArgs holds ProxyJump connection arguments.
-type JumpArgs struct {
-	User       string
-	Host       string
-	Port       int
-	AuthType   string
-	Identity   string
-	Passphrase string
-}
-
-// Runner executes SSH via the native ssh command using Vault-signed certificates.
+// Runner executes SSH via the native ssh command using server-issued certificates.
 type Runner struct {
-	cfg         *Config
-	vaultClient vault.VaultClient
-	sshPath     string
-	logger      *slog.Logger
+	cfg     *Config
+	sshPath string
+	logger  *slog.Logger
 }
 
 // NewRunner creates a new Runner.
-func NewRunner(cfg *Config, vaultClient vault.VaultClient, logger *slog.Logger) (*Runner, error) {
+func NewRunner(cfg *Config, logger *slog.Logger) (*Runner, error) {
 	sshPath, err := exec.LookPath("ssh")
 	if err != nil {
 		return nil, fmt.Errorf("ssh command not found in PATH: %w", err)
 	}
 	return &Runner{
-		cfg:         cfg,
-		vaultClient: vaultClient,
-		sshPath:     sshPath,
-		logger:      logger,
+		cfg:     cfg,
+		sshPath: sshPath,
+		logger:  logger,
 	}, nil
 }
 
-// Run prepares keys/certificates and runs the ssh command.
+// Run prepares keys/certificates/known_hosts in a private temp dir and runs ssh.
 // It returns the ssh exit code, or 0 with an error for internal failures.
 func (r *Runner) Run(ctx context.Context, args SSHArgs) (int, error) {
+	if args.Material == nil {
+		return 0, errors.New("certificate material is required")
+	}
+
 	tmpDir, err := os.MkdirTemp("", "conduit-cli-*")
 	if err != nil {
 		return 0, fmt.Errorf("create temp dir: %w", err)
@@ -72,25 +58,9 @@ func (r *Runner) Run(ctx context.Context, args SSHArgs) (int, error) {
 		_ = os.RemoveAll(tmpDir)
 	}()
 
-	configPath := filepath.Join(tmpDir, "config")
-	configBuilder := &strings.Builder{}
-
-	if args.Jump != nil {
-		if err := r.writeHostBlock(ctx, configBuilder, tmpDir, "conduit-jump-0", args.Jump.User, args.Jump.Host, args.Jump.Port, args.Jump.AuthType, args.Jump.Identity, args.Jump.Passphrase, ""); err != nil {
-			return 0, err
-		}
-	}
-
-	jumpRef := ""
-	if args.Jump != nil {
-		jumpRef = "conduit-jump-0"
-	}
-	if err := r.writeHostBlock(ctx, configBuilder, tmpDir, "target", args.User, args.Host, args.Port, args.AuthType, args.Identity, args.Passphrase, jumpRef); err != nil {
+	configPath, err := r.writeSSHConfig(tmpDir, args)
+	if err != nil {
 		return 0, err
-	}
-
-	if err := os.WriteFile(configPath, []byte(configBuilder.String()), 0600); err != nil {
-		return 0, fmt.Errorf("write ssh config: %w", err)
 	}
 
 	sshArgs := []string{"-F", configPath}
@@ -126,6 +96,39 @@ func (r *Runner) Run(ctx context.Context, args SSHArgs) (int, error) {
 	return 0, nil
 }
 
+func (r *Runner) writeSSHConfig(tmpDir string, args SSHArgs) (string, error) {
+	m := args.Material
+
+	knownHostsPath := r.cfg.KnownHosts
+	strictHostKeyChecking := false
+	if strings.TrimSpace(m.KnownHosts) != "" {
+		knownHostsPath = filepath.Join(tmpDir, "known_hosts")
+		content := strings.TrimRight(m.KnownHosts, "\n") + "\n"
+		if err := os.WriteFile(knownHostsPath, []byte(content), 0600); err != nil {
+			return "", fmt.Errorf("write known_hosts: %w", err)
+		}
+		strictHostKeyChecking = true
+	}
+
+	b := &strings.Builder{}
+	jumpRef := ""
+	if m.JumpHost != "" {
+		jumpRef = "conduit-jump-0"
+		if err := r.writeJumpBlock(b, tmpDir, jumpRef, m, args.JumpIdentity, args.JumpPassphrase, knownHostsPath, strictHostKeyChecking); err != nil {
+			return "", err
+		}
+	}
+	if err := r.writeTargetBlock(b, tmpDir, "target", m, jumpRef, knownHostsPath, strictHostKeyChecking); err != nil {
+		return "", err
+	}
+
+	configPath := filepath.Join(tmpDir, "config")
+	if err := os.WriteFile(configPath, []byte(b.String()), 0600); err != nil {
+		return "", fmt.Errorf("write ssh config: %w", err)
+	}
+	return configPath, nil
+}
+
 func validateSSHConfigToken(name, v string) error {
 	if v == "" || strings.ContainsAny(v, " \t\r\n\x00") || strings.HasPrefix(v, "-") {
 		return fmt.Errorf("invalid %s %q", name, v)
@@ -133,78 +136,116 @@ func validateSSHConfigToken(name, v string) error {
 	return nil
 }
 
-// writeHostBlock writes a Host block into the ssh_config builder.
-func (r *Runner) writeHostBlock(ctx context.Context, b *strings.Builder, tmpDir, alias, user, host string, port int, authType, identity, passphrase, proxyJump string) error {
-	if err := validateSSHConfigToken("user", user); err != nil {
+func (r *Runner) writeTargetBlock(b *strings.Builder, tmpDir, alias string, m *CertCache, proxyJump, knownHostsPath string, strictHostKeyChecking bool) error {
+	if err := validateSSHConfigToken("user", m.SSHUsername); err != nil {
 		return err
 	}
-	if err := validateSSHConfigToken("host", host); err != nil {
+	if err := validateSSHConfigToken("host", m.Host); err != nil {
 		return err
 	}
-	if err := validateSSHConfigToken("known_hosts", r.cfg.KnownHosts); err != nil {
-		return err
+	if knownHostsPath != "" {
+		if err := validateSSHConfigToken("known_hosts", knownHostsPath); err != nil {
+			return err
+		}
+	}
+
+	keyPath := filepath.Join(tmpDir, alias+"_key")
+	certPath := filepath.Join(tmpDir, alias+"_cert")
+	if err := os.WriteFile(keyPath, []byte(m.PrivateKeyPEM), 0600); err != nil {
+		return fmt.Errorf("write private key: %w", err)
+	}
+	if err := os.WriteFile(certPath, []byte(m.Certificate), 0600); err != nil {
+		return fmt.Errorf("write certificate: %w", err)
 	}
 
 	fmt.Fprintf(b, "Host %s\n", alias)
-	fmt.Fprintf(b, "    HostName %s\n", host)
-	fmt.Fprintf(b, "    Port %d\n", port)
-	fmt.Fprintf(b, "    User %s\n", user)
-
+	fmt.Fprintf(b, "    HostName %s\n", m.Host)
+	fmt.Fprintf(b, "    Port %d\n", m.Port)
+	fmt.Fprintf(b, "    User %s\n", m.SSHUsername)
 	if proxyJump != "" {
 		fmt.Fprintf(b, "    ProxyJump %s\n", proxyJump)
 	}
+	fmt.Fprintf(b, "    IdentityFile %s\n", keyPath)
+	fmt.Fprintf(b, "    CertificateFile %s\n", certPath)
+	if knownHostsPath != "" {
+		fmt.Fprintf(b, "    UserKnownHostsFile %s\n", knownHostsPath)
+		if strictHostKeyChecking {
+			b.WriteString("    StrictHostKeyChecking yes\n")
+		}
+	}
+	b.WriteString("\n")
+	return nil
+}
 
-	switch authType {
+func (r *Runner) writeJumpBlock(b *strings.Builder, tmpDir, alias string, m *CertCache, jumpIdentity, jumpPassphrase, knownHostsPath string, strictHostKeyChecking bool) error {
+	if err := validateSSHConfigToken("user", m.JumpUsername); err != nil {
+		return err
+	}
+	if err := validateSSHConfigToken("host", m.JumpHost); err != nil {
+		return err
+	}
+	if knownHostsPath != "" {
+		if err := validateSSHConfigToken("known_hosts", knownHostsPath); err != nil {
+			return err
+		}
+	}
+
+	fmt.Fprintf(b, "Host %s\n", alias)
+	fmt.Fprintf(b, "    HostName %s\n", m.JumpHost)
+	fmt.Fprintf(b, "    Port %d\n", m.JumpPort)
+	fmt.Fprintf(b, "    User %s\n", m.JumpUsername)
+
+	switch m.JumpAuthType {
 	case "vault", "":
-		privPEM, pubOpenSSH, err := sshconn.GenerateKeyPair()
-		if err != nil {
-			return fmt.Errorf("generate key pair: %w", err)
-		}
-		defer clear(privPEM)
-		r.logger.Debug("signing certificate via vault", "alias", alias, "principal", user)
-		cert, err := r.vaultClient.SignPublicKey(ctx, pubOpenSSH, user)
-		if err != nil {
-			return fmt.Errorf("vault signing failed: %w", err)
-		}
 		keyPath := filepath.Join(tmpDir, alias+"_key")
 		certPath := filepath.Join(tmpDir, alias+"_cert")
-		if err := os.WriteFile(keyPath, privPEM, 0600); err != nil {
-			return fmt.Errorf("write private key: %w", err)
+		if err := os.WriteFile(keyPath, []byte(m.JumpPrivateKey), 0600); err != nil {
+			return fmt.Errorf("write jump private key: %w", err)
 		}
-		if err := os.WriteFile(certPath, []byte(cert), 0600); err != nil {
-			return fmt.Errorf("write certificate: %w", err)
+		if err := os.WriteFile(certPath, []byte(m.JumpCertificate), 0600); err != nil {
+			return fmt.Errorf("write jump certificate: %w", err)
 		}
 		fmt.Fprintf(b, "    IdentityFile %s\n", keyPath)
 		fmt.Fprintf(b, "    CertificateFile %s\n", certPath)
 
 	case "pubkey":
-		keyData, err := os.ReadFile(identity)
-		if err != nil {
-			return fmt.Errorf("read identity file %q: %w", identity, err)
+		identity := strings.TrimSpace(jumpIdentity)
+		if identity == "" {
+			identity = r.cfg.JumpIdentity
 		}
-		defer clear(keyData)
-		// If a passphrase is provided, decrypt the key so ssh does not need to prompt.
-		if passphrase != "" {
-			passBytes := []byte(passphrase)
-			defer clear(passBytes)
-			decrypted, err := decryptPrivateKey(keyData, passBytes)
+		if identity != "" {
+			keyData, err := os.ReadFile(identity)
 			if err != nil {
-				return fmt.Errorf("decrypt identity file: %w", err)
+				return fmt.Errorf("read jump identity file %q: %w", identity, err)
 			}
-			defer clear(decrypted)
-			keyData = decrypted
+			defer clear(keyData)
+			if jumpPassphrase != "" {
+				passBytes := []byte(jumpPassphrase)
+				defer clear(passBytes)
+				decrypted, err := decryptPrivateKey(keyData, passBytes)
+				if err != nil {
+					return fmt.Errorf("decrypt jump identity file: %w", err)
+				}
+				defer clear(decrypted)
+				keyData = decrypted
+			}
+			keyPath := filepath.Join(tmpDir, alias+"_key")
+			if err := os.WriteFile(keyPath, keyData, 0600); err != nil {
+				return fmt.Errorf("write jump identity key: %w", err)
+			}
+			fmt.Fprintf(b, "    IdentityFile %s\n", keyPath)
 		}
-		keyPath := filepath.Join(tmpDir, alias+"_key")
-		if err := os.WriteFile(keyPath, keyData, 0600); err != nil {
-			return fmt.Errorf("write identity key: %w", err)
-		}
-		fmt.Fprintf(b, "    IdentityFile %s\n", keyPath)
 
-	case "password":
-		// No identity file; the native ssh command prompts for the password.
+	default:
+		return fmt.Errorf("unsupported jump auth type %q", m.JumpAuthType)
 	}
 
-	fmt.Fprintf(b, "    UserKnownHostsFile %s\n", r.cfg.KnownHosts)
+	if knownHostsPath != "" {
+		fmt.Fprintf(b, "    UserKnownHostsFile %s\n", knownHostsPath)
+		if strictHostKeyChecking {
+			b.WriteString("    StrictHostKeyChecking yes\n")
+		}
+	}
 	b.WriteString("\n")
 	return nil
 }

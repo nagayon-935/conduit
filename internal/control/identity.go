@@ -116,17 +116,30 @@ func (s *Store) NewLogin(u User) (string, string, error) {
 	token, csrf := Random(), Random()
 	now := time.Now().Unix()
 	err := s.Mutation(u.ID, "auth.login", u.ID, "", func(tx *sql.Tx) error {
-		_, e := tx.Exec("INSERT INTO login_sessions VALUES(?,?,?,?,?,?)", TokenHash(token), u.ID, u.Version, csrf, now, now)
+		_, e := tx.Exec("INSERT INTO login_sessions(hash,user_id,version,csrf,created,active,kind) VALUES(?,?,?,?,?,?,?)", TokenHash(token), u.ID, u.Version, csrf, now, now, "web")
 		return e
 	})
 	return token, csrf, err
 }
 
+func (s *Store) NewCLILogin(u User) (string, error) {
+	token := Random()
+	now := time.Now().Unix()
+	err := s.Mutation(u.ID, "auth.cli_login", u.ID, "", func(tx *sql.Tx) error {
+		_, e := tx.Exec("INSERT INTO login_sessions(hash,user_id,version,csrf,created,active,kind) VALUES(?,?,?,?,?,?,?)", TokenHash(token), u.ID, u.Version, "", now, now, "cli")
+		return e
+	})
+	return token, err
+}
+
 func (s *Store) Login(hash string) (Login, User, error) {
 	var l Login
-	err := s.DB.QueryRow("SELECT * FROM login_sessions WHERE hash=?", hash).Scan(&l.Hash, &l.UserID, &l.Version, &l.CSRF, &l.Created, &l.Active)
+	err := s.DB.QueryRow("SELECT hash,user_id,version,csrf,created,active,kind FROM login_sessions WHERE hash=?", hash).Scan(&l.Hash, &l.UserID, &l.Version, &l.CSRF, &l.Created, &l.Active, &l.Kind)
 	if err != nil {
 		return l, User{}, err
+	}
+	if l.Kind != "web" {
+		return l, User{}, ErrLoginExpired
 	}
 	u, err := s.User(l.UserID)
 	now := time.Now().Unix()
@@ -138,6 +151,26 @@ func (s *Store) Login(hash string) (Login, User, error) {
 		return l, User{}, e
 	}
 	if !u.Enabled || u.Version != l.Version || now >= l.Created+int64(p.LoginHours)*3600 || now >= l.Active+int64(p.LoginIdleMinutes)*60 {
+		return l, User{}, ErrLoginExpired
+	}
+	return l, u, nil
+}
+
+func (s *Store) CLILogin(hash string) (Login, User, error) {
+	var l Login
+	err := s.DB.QueryRow("SELECT hash,user_id,version,csrf,created,active,kind FROM login_sessions WHERE hash=?", hash).Scan(&l.Hash, &l.UserID, &l.Version, &l.CSRF, &l.Created, &l.Active, &l.Kind)
+	if err != nil {
+		return l, User{}, err
+	}
+	if l.Kind != "cli" {
+		return l, User{}, ErrLoginExpired
+	}
+	u, err := s.User(l.UserID)
+	if err != nil {
+		return l, User{}, err
+	}
+	now := time.Now().Unix()
+	if !u.Enabled || u.Version != l.Version || now >= l.Created+24*3600 {
 		return l, User{}, ErrLoginExpired
 	}
 	return l, u, nil

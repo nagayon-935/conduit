@@ -45,7 +45,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(apiFetch).mockImplementation(async (url) => {
     if (url === "/api/auth/me") return alice;
-    return { theme: "tokyo-night", font_size: 14, favorites: [] };
+    throw new Error(`unexpected apiFetch: ${url}`);
   });
 });
 describe("authenticated portal", () => {
@@ -65,11 +65,10 @@ describe("authenticated portal", () => {
   });
   it("retains terminal workspace across history and administrator navigation", async () => {
     const admin = { ...alice, user: { ...alice.user, role: "admin" as const } };
-    vi.mocked(apiFetch).mockImplementation(async (url) =>
-      url === "/api/auth/me"
-        ? admin
-        : { theme: "tokyo-night", font_size: 14, favorites: [] },
-    );
+    vi.mocked(apiFetch).mockImplementation(async (url) => {
+      if (url === "/api/auth/me") return admin;
+      throw new Error(`unexpected apiFetch: ${url}`);
+    });
     render(<App />);
     await screen.findByTestId("retained-workspace");
     fireEvent.click(screen.getByRole("button", { name: "接続履歴" }));
@@ -113,5 +112,13 @@ describe("authenticated portal", () => {
       name: "最初にパスワードを変更してください",
     });
     expect(lifecycle.mounts).not.toHaveBeenCalled();
+  });
+  it("shows 5 minutes default grace period in logout dialog", async () => {
+    render(<App />);
+    await screen.findByTestId("retained-workspace");
+    fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
+    expect(
+      await screen.findByText(/SSH セッションは最大 5 分間保持されます。/),
+    ).toBeInTheDocument();
   });
 });

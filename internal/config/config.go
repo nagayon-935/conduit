@@ -42,7 +42,7 @@ func Load() (*Config, error) {
 	cfg := &Config{
 		ServerAddr:        ":8080",
 		VaultSSHMount:     "ssh",
-		GracePeriod:       15 * time.Minute,
+		GracePeriod:       5 * time.Minute,
 		SessionGCInterval: 1 * time.Minute,
 		IdleTimeout:       30 * time.Minute,
 	}
