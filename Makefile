@@ -20,6 +20,7 @@ dev:
 tidy:
 	go mod tidy
 
+test: export CGO_ENABLED=1
 test:
 	go test -race -count=1 ./...
 

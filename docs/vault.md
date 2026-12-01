@@ -1,7 +1,7 @@
 # Conduit Vault セットアップ
 
 HashiCorp Vault の SSH Secrets Engine を使って短命 SSH 証明書を発行します（Web 接続は TTL=5分、CLI 接続は TTL=12時間）。
-Vault は VM②（Conduit サーバーとは別の VM）または同一ラボ内ネットワークで動かすことを想定しています。
+[デプロイ手順](../DEPLOY.md) は Vault と Conduit を同一 VM に配置します。別 VM に配置する場合も、backend コンテナから到達できる Vault のアドレスを `VAULT_ADDR` に設定します。
 
 ## 概要
 
@@ -25,8 +25,8 @@ Conduit バックエンドのみが Vault へ署名リクエストを行いま�
 ```
 docker-compose.vault.yml          # Vault コンテナ起動定義
 docker/vault-prod/
-├── vault.hcl                     # Vault サーバー設定
-└── (vault-data/ はバインドマウント)
+└── vault.hcl                     # Vault サーバー設定
+vault-data/                       # ホスト側のデータ。/vault/data へマウント
 scripts/
 ├── vault-init-prod.sh            # 対話型初期化スクリプト（本番用）
 └── setup-ssh-server.sh           # 接続先 SSH サーバーへの CA 鍵登録スクリプト
@@ -37,8 +37,8 @@ scripts/
 | 項目 | 設定値 |
 |------|-------|
 | ストレージ | ファイルベース（`/vault/data`） |
-| リスナー | `0.0.0.0:8200`（TLS なし、ラボ内限定または nginx で終端） |
-| Web UI | 有効（`http://<VM②IP>:8200` でアクセス可） |
+| リスナー | `0.0.0.0:8200`（HTTP。付属の nginx は Conduit 用の TLS 終端） |
+| Web UI | 有効（`http://<VaultのIP>:8200` でアクセス可） |
 
 ## 起動
 
@@ -69,7 +69,7 @@ bash scripts/vault-init-prod.sh
 > ⚠️ Step 2 で生成された Unseal Keys と Root Token は `/tmp/vault-init-keys.txt` に保存されます。
 > 安全な場所に移動してください。**再表示はできません。**
 
-スクリプト終了後に出力される `VAULT_TOKEN` を VM① の `.env.prod` に設定します。
+スクリプト終了後に出力される `VAULT_TOKEN` を Conduit の `.env.prod` に設定します。
 
 ## conduit ロールの設定内容
 
@@ -118,7 +118,7 @@ VM を再起動すると Vault は Sealed 状態になります。3つの Unseal
 docker exec conduit-vault vault status -address=http://127.0.0.1:8200
 
 # Unseal（3回実行）
-docker exec -e VAULT_ADDR=http://127.0.0.1:8200 conduit-vault vault operator unseal
+docker exec -it -e VAULT_ADDR=http://127.0.0.1:8200 conduit-vault vault operator unseal
 ```
 
 ## 接続先 SSH サーバーへの CA 公開鍵登録
@@ -137,13 +137,7 @@ bash scripts/setup-ssh-server.sh http://<VaultのIP>:8200
 
 ## ファイアウォール設定
 
-Vault ポート（8200）はラボ内ネットワークからのみアクセスできるよう制限することを推奨します：
-
-```bash
-sudo ufw allow from 192.168.1.0/24 to any port 8200
-sudo ufw deny 8200
-sudo ufw enable
-```
+起動前に、TCP 8200 へ到達できる送信元を確認してください。付属の Compose はこのポートを全インターフェースに公開します。アクセス範囲の設定は [デプロイ手順](../DEPLOY.md#2-2-vault-を起動) を参照してください。
 
 ## トラブルシューティング
 
@@ -165,5 +159,5 @@ docker exec -e VAULT_ADDR=http://127.0.0.1:8200 -e VAULT_TOKEN=<root_token> \
 ### Vault が Sealed
 
 ```bash
-docker exec -e VAULT_ADDR=http://127.0.0.1:8200 conduit-vault vault operator unseal  # ×3
+docker exec -it -e VAULT_ADDR=http://127.0.0.1:8200 conduit-vault vault operator unseal  # ×3
 ```

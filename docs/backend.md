@@ -130,7 +130,7 @@ POST /api/app/sessions/{id}/ws-ticket → GET /ws?ticket=<ticket>
 ```text
 POST /api/cli/certs
   1. Bearer トークンと対象アカウントへの connect 権限を検証
-  2. 接続先（および踏み台）の DNS/IP と SSH_ALLOWED_CIDRS を検証
+  2. サーバーで接続先・踏み台の DNS/IP と SSH_ALLOWED_CIDRS を検証（SSH 接続時の名前解決は CLI 端末側）
   3. KNOWN_HOSTS_PATH から対象ホスト・踏み台の検証済みホスト鍵エントリを抽出
   4. クライアントから送信された Ed25519 公開鍵に対し Vault で署名（TTL=12h, key_id=conduit:<login>:cli）
   5. 発行中に権限や設定が変更されていないか再確認し、接続ログ（source="cli"）を記録して証明書と known_hosts を返却
@@ -154,7 +154,7 @@ POST /api/cli/certs
 | `GRACE_PERIOD` | | `5m` | 切断後のセッション保持期間（初期値） |
 | `SESSION_GC_INTERVAL` | | `1m` | 期限切れセッション GC 間隔 |
 | `SESSION_IDLE_TIMEOUT` | | `30m` | 無入力セッションの自動切断時間（`0` で無効） |
-| `RECORDING_ENABLED` | | `false` | セッション録画の初期有効状態 |
+| `RECORDING_ENABLED` | | 未設定 | 空でない値で録画を初期有効化。無効にするには未設定または空文字を使用 |
 | `RECORDING_DIR` | | `./recordings` | セッション録画ファイルの保存先ディレクトリ |
 
 ## 起動
@@ -181,9 +181,11 @@ docker compose up -d --build
 make test
 
 # カバレッジ
-go test -covermode=atomic -coverprofile=coverage.out ./...
+go test -race -count=1 -covermode=atomic -coverprofile=coverage.out ./...
 go tool cover -html=coverage.out
 ```
+
+Go の統合テストはプロセス内の SSH サーバーと模擬 Vault を使います。テスト実行にはローカルポートを開ける環境と、race 検出用の C コンパイラが必要です。
 
 ## Docker
 

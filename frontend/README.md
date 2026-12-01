@@ -56,7 +56,7 @@ src/
 ## 開発サーバーの起動
 
 ```bash
-npm install
+npm ci
 npm run dev   # http://localhost:5173
 ```
 
@@ -70,7 +70,7 @@ npm test      # vitest run
 npm run build # tsc && vite build（dist/ に出力）
 ```
 
-ビルド成果物は `docker/frontend/Dockerfile` で nginx により配信されます。
+本番用 Docker イメージは `dist/` を nginx の `/usr/share/nginx/html` に組み込みます。CD はこのイメージを Compose の `nginx` サービスとして起動します。開発サーバーのプロキシ設定は `vite.config.ts`、本番の API・WebSocket 転送設定は [nginx.conf](../nginx/nginx.conf) にあります。
 
 ## 主な機能
 

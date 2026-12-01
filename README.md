@@ -37,7 +37,7 @@ Browser (/login, /app, /admin)              Local terminal (conduit-cli)
                            └─ Linux / OpenSSH 接続先 (任意で 1 段の踏み台経由)
 ```
 
-Conduit のログインユーザーと接続先の SSH アカウントを分離しています。同じ SSH ユーザー名（例: `ubuntu`）を複数人で共有しても、Vault 証明書の `key_id`（`conduit:<login>:web|cli`）により接続先の `/var/log/auth.log` や Conduit の履歴・録画には実ユーザー名が記録されます。
+Conduit のログインユーザーと接続先の SSH アカウントを分離しています。同じ SSH ユーザー名（例: `ubuntu`）を複数人で共有しても、Vault 証明書の `key_id`（`conduit:<login>:web|cli`）で、接続先の sshd ログから利用者と接続経路を追跡できます。Conduit の履歴には Web セッションと CLI 証明書の発行を記録し、端末録画は Web セッションで利用できます。
 Vault へのアクセス権限を持つのは Conduit Server のみであり、利用者端末へ Vault トークンを配布する必要はありません。
 
 初回管理者作成、既存データ移行、復旧、権限・期限・共有の詳細は [導入手順](docs/admin-user-implementation.md)、設計の根拠は [分離設計](docs/admin-user-design.md) を参照してください。
@@ -182,7 +182,7 @@ make build-cli
 
 1. コマンドラインフラグ
 2. 環境変数
-3. 設定ファイル（`CONDUIT_CONFIG`、または `$XDG_CONFIG_HOME/conduit/config.yaml`、既定は `~/.config/conduit/config.yaml`）
+3. 設定ファイル（`--config`、または設定ディレクトリ内の `config.yaml`）
 4. デフォルト値
 
 | 環境変数 | フラグ | 説明 |
@@ -193,7 +193,8 @@ make build-cli
 | `CONDUIT_KNOWN_HOSTS` | `--known-hosts` | サーバーから `known_hosts` が配布されない開発時等のフォールバック先 |
 | `CONDUIT_JUMP_IDENTITY` | `--jump-identity` | `pubkey` 認証の踏み台で使う秘密鍵パス |
 | `CONDUIT_LOG_LEVEL` | `--log-level` | ログレベル（`silent` / `info` / `debug`、既定: `silent`） |
-| `CONDUIT_CONFIG` | `--config` | 設定ファイルのパスを上書き |
+| `CONDUIT_CONFIG` | — | 設定・セッション・証明書キャッシュのディレクトリ。既定は `$XDG_CONFIG_HOME/conduit` または `~/.config/conduit` |
+| — | `--config` | 読み込む設定ファイルを指定 |
 
 設定ファイル `~/.config/conduit/config.yaml` の例：
 
@@ -220,7 +221,8 @@ log:
 ./bin/conduit-cli login --server https://conduit.example.com -u alice
 
 # 自己署名証明書を使う場合
-./bin/conduit-cli login --server https://192.168.1.100 --ca-cert ./nginx/certs/server.crt -u alice
+export CONDUIT_CA_CERT="$PWD/nginx/certs/server.crt"
+./bin/conduit-cli login --server https://192.168.1.100 -u alice
 
 # 2. 接続が許可されているターゲット一覧を表示
 ./bin/conduit-cli list
@@ -269,7 +271,7 @@ log:
 ### 前提条件
 
 - Go 1.25+
-- Node.js 18+
+- Node.js 20（CI・Docker ビルドと同じ系列）
 - HashiCorp Vault（SSH Secrets Engine 有効化済み）
 
 ### 環境変数
@@ -288,7 +290,7 @@ log:
 | `GRACE_PERIOD` | `5m` | 初期の SSH 再接続猶予 |
 | `SESSION_GC_INTERVAL` | `1m` | SSH の GC 間隔 |
 | `SESSION_IDLE_TIMEOUT` | `30m` | 初期の SSH 無入力期限。`0` で無効 |
-| `RECORDING_ENABLED` | 無効 | 初期の録画設定 |
+| `RECORDING_ENABLED` | 未設定（無効） | 初期の録画設定。空文字で無効、空でない値で有効 |
 | `RECORDING_DIR` | `./recordings` | 録画ディレクトリ（DB と合わせて永続化） |
 
 期限・録画・保持期間は管理画面の運用設定で変更できます。DB に保存済みの運用設定が初期環境変数より優先します。
@@ -313,7 +315,7 @@ make dev
 
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev   # http://localhost:5173 で起動
 ```
 
@@ -345,6 +347,16 @@ go tool cover -html=coverage.out
 
 ---
 
+## CI/CD とリリース
+
+| 契機 | 実行内容 |
+| --- | --- |
+| ブランチへの push、`main` 宛てのプルリクエスト | Go の vet・race テスト・カバレッジ、フロントエンドのテスト・型検査・ビルド、本番 Compose 構成の検証と両イメージのビルド |
+| `main` への push の CI 成功 | 対象コミットが CD 開始時の `main` 先頭なら backend と frontend を GHCR に公開。デプロイが有効な環境では両イメージを digest 指定で起動 |
+| バージョンタグ（例 `v1.2.3`）の push | タグのコードで CI を実行。成功後、両イメージを公開し、Linux amd64・arm64 用のサーバーと CLI、`frontend-dist.tar.gz` を GitHub Release に添付 |
+
+本番デプロイの有効化とバージョンを指定した更新手順は [デプロイ手順](DEPLOY.md#github-actions-からのデプロイ) を参照してください。
+
 ## API
 
 - `/api/auth/*`: Web ログイン・ログアウト・パスワード変更
@@ -358,7 +370,7 @@ Web 端末の接続作成は `POST /api/app/sessions` に `target_account_id`（
 
 端末は所有者・共有宛先の権限を検証して `ws-ticket` から 30 秒のチケットを発行し、Cookie とともに `/ws?ticket=...` で一回限り使用します。Binary frame は端末入出力、Text frame は ping/resize の JSON 制御です。
 
-`GET /healthz` は公開の最小 liveness です。旧匿名 API・旧 WS token/share 接続は廃止しました。詳細な API と権限モデルは [設計書](docs/admin-user-design.md#9-api-設計) および [バックエンド設計](docs/backend.md) を参照してください。
+`GET /healthz` は公開の最小 liveness です。旧匿名 API・旧 WS token/share 接続は廃止しました。現行の API は [バックエンド](docs/backend.md)、権限と運用手順は [管理者ガイド](docs/admin-user-implementation.md) を参照してください。
 
 ---
 

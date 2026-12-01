@@ -26,7 +26,7 @@ VM に必要なもの:
 
 ```bash
 # Docker + Docker Compose のインストール
-sudo apt update && sudo apt install -y ca-certificates curl
+sudo apt update && sudo apt install -y ca-certificates curl gnupg git python3
 sudo install -m 0755 -d /etc/apt/keyrings
 curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
   | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
@@ -64,6 +64,8 @@ sudo chown -R 100:100 vault-data
 
 ### 2-2. Vault を起動
 
+Vault の起動前に、上流のファイアウォールやセキュリティグループで TCP 8200 の送信元を backend と管理端末のネットワークに限定します。`docker-compose.vault.yml` の既定値 `8200:8200` は全インターフェースに公開されます。Docker の公開ポートへの通信は UFW の通常の受信ルールを通る前に転送されるため、許可範囲の外から接続できないことも確認してください。[Docker と UFW](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw)
+
 ```bash
 docker compose -f docker-compose.vault.yml up -d
 ```
@@ -99,17 +101,6 @@ sudo bash scripts/vault-auto-unseal-setup.sh
 ```
 
 手順 2-3 で控えた Unseal Key を入力します（通常 3 つ）。
-
-### 2-5. ファイアウォール設定
-
-Vault は同一 VM 内とラボ内ネットワークからのみアクセスできるように制限します。外部に 8200 を公開しないでください。
-
-```bash
-# Vault ポートをラボ内ネットワーク (例: 192.168.1.0/24) のみに制限
-sudo ufw allow from 192.168.1.0/24 to any port 8200
-sudo ufw deny 8200
-sudo ufw enable
-```
 
 ---
 
@@ -230,7 +221,8 @@ docker compose -f docker-compose.prod.yml logs -f
 ローカル端末から `conduit-cli` で接続する場合は、まず Web ブラウザで初回パスワード変更を済ませたうえでログインします。自己署名 TLS 証明書を使用している環境では `--ca-cert`（または `CONDUIT_CA_CERT` / `config.yaml` の `server.ca_cert`）で証明書ファイルを指定してください：
 
 ```bash
-conduit-cli login --server https://<VMのIPまたはホスト名> --ca-cert ./nginx/certs/server.crt -u <ログインID>
+export CONDUIT_CA_CERT="$PWD/nginx/certs/server.crt"
+conduit-cli login --server https://192.168.1.100 -u alice
 conduit-cli list
 conduit-cli ssh <ターゲット名>
 ```
@@ -243,13 +235,13 @@ DB と録画には Compose の永続ボリュームを使用します。通常�
 
 ## 緊急アクセス経路（Break-glass）の確保
 
-Conduit は SSH パスワード認証を廃止し、接続先の認証を Vault 発行の SSH 証明書に一本化しています。そのため、**Vault 自体が停止・Sealed 状態・トークン失効に陥ると、Conduit（Web・`conduit-cli` の新規発行）経由ではどのサーバーにも SSH 接続できなくなります**。
+Conduit は SSH パスワード認証を廃止し、接続先の認証を Vault 発行の SSH 証明書に一本化しています。そのため、**Vault 自体が停止・Sealed 状態・トークン失効に陥ると、新しい証明書の発行が停止します。CLI は権限のある接続先に有効な証明書をキャッシュしている間、その証明書を再利用できます**。
 
 障害復旧不能を防ぐため、運用ルールとして以下を必ず確保してください：
 
 1. **Vault ホスト（および最低 1 台の管理経路）への独立アクセス**: クラウドコンソール（AWS SSM / GCP Serial Console / Proxmox・VMware コンソール等）または Conduit 外で管理する緊急用（Break-glass）SSH 鍵を必ず維持してください。
 2. **接続先サーバーの `sshd_config` 設定**: 緊急用アカウントまたは管理者の緊急用公開鍵（`~/.ssh/authorized_keys`）を完全に塞がない構成にしておき、Vault 障害時に直接ログインして復旧作業を行える状態を保ってください。
-3. **Unseal Keys と Root Token の保管**: Vault を別管理の場所へ安全に保管し、再起動後の復旧手順を事前に確認しておいてください。
+3. **Unseal Keys と Root Token の保管**: これらの値を別管理の場所へ安全に保管し、再起動後の復旧手順を事前に確認しておいてください。
 
 ---
 
@@ -263,8 +255,7 @@ docker compose -f docker-compose.vault.yml stop    # 停止
 # Conduit
 docker compose -f docker-compose.prod.yml start    # 起動
 docker compose -f docker-compose.prod.yml stop     # 停止
-docker compose -f docker-compose.prod.yml down && docker compose -f docker-compose.prod.yml up -d  # 再起動（.env.prod の変更を反映させる場合）
-# ※ restart コマンドは .env.prod の変更を読み込まないため、環境変数を変更した場合は down → up を使うこと
+docker compose -f docker-compose.prod.yml up -d  # ソースビルド構成で .env.prod の変更を反映
 ```
 
 ### Vault の自動 Unseal（VM 再起動後）
@@ -301,12 +292,12 @@ systemctl status vault-auto-unseal.timer
 #### 手動 Unseal（自動 Unseal を設定していない場合）
 
 ```bash
-docker exec conduit-vault vault operator unseal  # ×3回（Unseal Keys を使用）
+docker exec -it -e VAULT_ADDR=http://127.0.0.1:8200 conduit-vault vault operator unseal  # ×3回（Unseal Keys を使用）
 ```
 
 ---
 
-## アップデート
+## ソースからのアップデート
 
 ```bash
 # リポジトリを更新
@@ -321,6 +312,41 @@ docker compose -f docker-compose.prod.yml up -d --build
 ```
 
 ---
+
+## GitHub Actions からのデプロイ
+
+CD は Linux amd64 用の backend と frontend（nginx）の両イメージを GHCR に公開します。タグ `sha-<40 桁のコミット SHA>` と `latest` は main のビルドを指します。自動デプロイでは、同じビルドで得た二つの digest を使います。
+
+1. デプロイ先では手順 1〜4 を済ませ、初期管理者、`.env.prod`、TLS 証明書、`config/known_hosts` を準備します。既存環境では、両サービスを定義した本版の `docker-compose.ghcr.yml` と対応する `docker-compose.prod.yml`、`nginx/nginx.conf` を配置します。CD が更新するのはコンテナイメージです。
+2. デプロイ用 SSH ユーザーが配置ディレクトリで Docker Compose を実行できることを確認します。GHCR 用の Compose 構成は `!reset` と `up --wait` に対応する Compose を使用します。次のコマンドで設定を検証できます。
+3. GitHub の Environment `production` に下表の Secrets を登録します。自動デプロイを有効にするには、**リポジトリの Actions 変数** `DEPLOY_ENABLED` に `true` を指定します。未設定の場合もイメージは公開されます。
+
+```bash
+docker compose -f docker-compose.prod.yml -f docker-compose.ghcr.yml config --quiet
+```
+
+| Environment Secret | 値 |
+| --- | --- |
+| `SSH_HOST` / `SSH_USER` | デプロイ先のホスト名と SSH ユーザー |
+| `SSH_KEY` | デプロイ用の秘密鍵 |
+| `SSH_FINGERPRINT` | デプロイ先の SSH ホスト鍵の SHA256 フィンガープリント。サーバーのコンソールなど信頼済み経路で確認した値 |
+| `DEPLOY_DIR` | 上記の Compose ファイルと運用設定を配置した絶対パス |
+
+CD は両イメージを pull してから backend と nginx を再作成します。backend の再作成でライブ Web SSH セッションは終了します。更新後は `/healthz` に加えて `/login` で画面の表示を確認してください。
+
+### バージョン指定とロールバック
+
+GHCR が非公開なら、手動操作するユーザーで事前に `docker login ghcr.io` を実行してください。`TAG` を公開済みのリリースタグまたは `sha-<コミット SHA>` に置き換えて実行します。イメージ指定は同じシェルで後続の Compose 操作にも使用します。
+
+```bash
+TAG=v1.2.3
+export BACKEND_IMAGE="ghcr.io/nagayon-935/conduit/backend:$TAG"
+export FRONTEND_IMAGE="ghcr.io/nagayon-935/conduit/frontend:$TAG"
+docker compose -f docker-compose.prod.yml -f docker-compose.ghcr.yml pull
+docker compose -f docker-compose.prod.yml -f docker-compose.ghcr.yml up -d --no-build --force-recreate --wait
+```
+
+直前の版に戻すには、DB の互換性を確認してから両方のイメージに直前のタグまたは各イメージの digest を指定し、同じ手順で起動します。DB と録画の復旧には更新前のバックアップを使います。初めて GHCR に移行する環境では、従来のソースビルド版も復旧候補として記録しておいてください。
 
 ## トラブルシューティング
 
@@ -379,8 +405,8 @@ bash scripts/vault-init-prod.sh
 ### Vault が Sealed
 
 ```bash
-docker exec conduit-vault vault status
-docker exec conduit-vault vault operator unseal  # ×3回
+docker exec -e VAULT_ADDR=http://127.0.0.1:8200 conduit-vault vault status
+docker exec -it -e VAULT_ADDR=http://127.0.0.1:8200 conduit-vault vault operator unseal  # ×3回
 ```
 
 自動 Unseal が設定済みの場合は以下でも可:
@@ -402,4 +428,3 @@ docker compose -f docker-compose.prod.yml logs backend
 1. Vault が Unseal されているか確認: `curl http://<VMのIP>:8200/v1/sys/health`
 2. SSH サーバーに CA 公開鍵が設定されているか確認
 3. 接続ユーザーが SSH サーバーに存在するか確認
-```

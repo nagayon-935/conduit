@@ -82,11 +82,13 @@ var sshCmd = &cobra.Command{
 	SilenceErrors: true,
 }
 
+var version = "0.2.0"
+
 var versionCmd = &cobra.Command{
 	Use:   "version",
 	Short: "Print version information",
 	Run: func(cmd *cobra.Command, args []string) {
-		fmt.Fprintln(cmd.OutOrStdout(), "conduit-cli version 0.2.0")
+		fmt.Fprintln(cmd.OutOrStdout(), "conduit-cli version", version)
 	},
 }
 
