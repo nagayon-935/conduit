@@ -99,28 +99,38 @@ func (r *Runner) Run(ctx context.Context, args SSHArgs) (int, error) {
 func (r *Runner) writeSSHConfig(tmpDir string, args SSHArgs) (string, error) {
 	m := args.Material
 
-	knownHostsPath := r.cfg.KnownHosts
-	strictHostKeyChecking := false
+	b := sshConfigWriter{tmpDir: tmpDir, knownHostsPath: r.cfg.KnownHosts}
 	if strings.TrimSpace(m.KnownHosts) != "" {
-		knownHostsPath = filepath.Join(tmpDir, "known_hosts")
+		b.knownHostsPath = filepath.Join(tmpDir, "known_hosts")
 		content := strings.TrimRight(m.KnownHosts, "\n") + "\n"
-		if err := os.WriteFile(knownHostsPath, []byte(content), 0600); err != nil {
+		if err := os.WriteFile(b.knownHostsPath, []byte(content), 0600); err != nil {
 			return "", fmt.Errorf("write known_hosts: %w", err)
 		}
-		strictHostKeyChecking = true
+		b.strictHostKeyChecking = true
 	}
 
-	b := &strings.Builder{}
 	jumpRef := ""
 	if m.JumpHost != "" {
 		jumpRef = "conduit-jump-0"
-		if err := r.writeJumpBlock(b, tmpDir, jumpRef, m, args.JumpIdentity, args.JumpPassphrase, knownHostsPath, strictHostKeyChecking); err != nil {
+		if err := b.startHost(jumpRef, m.JumpHost, m.JumpPort, m.JumpUsername); err != nil {
 			return "", err
 		}
+		if err := b.writeJumpAuth(jumpRef, args, r.cfg.JumpIdentity); err != nil {
+			return "", err
+		}
+		b.endHost()
 	}
-	if err := r.writeTargetBlock(b, tmpDir, "target", m, jumpRef, knownHostsPath, strictHostKeyChecking); err != nil {
+
+	if err := b.startHost("target", m.Host, m.Port, m.SSHUsername); err != nil {
 		return "", err
 	}
+	if jumpRef != "" {
+		fmt.Fprintf(&b, "    ProxyJump %s\n", jumpRef)
+	}
+	if err := b.writeCertificate("target", m.PrivateKeyPEM, m.Certificate, ""); err != nil {
+		return "", err
+	}
+	b.endHost()
 
 	configPath := filepath.Join(tmpDir, "config")
 	if err := os.WriteFile(configPath, []byte(b.String()), 0600); err != nil {
@@ -136,117 +146,98 @@ func validateSSHConfigToken(name, v string) error {
 	return nil
 }
 
-func (r *Runner) writeTargetBlock(b *strings.Builder, tmpDir, alias string, m *CertCache, proxyJump, knownHostsPath string, strictHostKeyChecking bool) error {
-	if err := validateSSHConfigToken("user", m.SSHUsername); err != nil {
+type sshConfigWriter struct {
+	strings.Builder
+	tmpDir                string
+	knownHostsPath        string
+	strictHostKeyChecking bool
+}
+
+func (b *sshConfigWriter) startHost(alias, host string, port int, user string) error {
+	if err := validateSSHConfigToken("user", user); err != nil {
 		return err
 	}
-	if err := validateSSHConfigToken("host", m.Host); err != nil {
+	if err := validateSSHConfigToken("host", host); err != nil {
 		return err
 	}
-	if knownHostsPath != "" {
-		if err := validateSSHConfigToken("known_hosts", knownHostsPath); err != nil {
+	if b.knownHostsPath != "" {
+		if err := validateSSHConfigToken("known_hosts", b.knownHostsPath); err != nil {
 			return err
 		}
 	}
 
-	keyPath := filepath.Join(tmpDir, alias+"_key")
-	certPath := filepath.Join(tmpDir, alias+"_cert")
-	if err := os.WriteFile(keyPath, []byte(m.PrivateKeyPEM), 0600); err != nil {
-		return fmt.Errorf("write private key: %w", err)
-	}
-	if err := os.WriteFile(certPath, []byte(m.Certificate), 0600); err != nil {
-		return fmt.Errorf("write certificate: %w", err)
-	}
-
 	fmt.Fprintf(b, "Host %s\n", alias)
-	fmt.Fprintf(b, "    HostName %s\n", m.Host)
-	fmt.Fprintf(b, "    Port %d\n", m.Port)
-	fmt.Fprintf(b, "    User %s\n", m.SSHUsername)
-	if proxyJump != "" {
-		fmt.Fprintf(b, "    ProxyJump %s\n", proxyJump)
-	}
-	fmt.Fprintf(b, "    IdentityFile %s\n", keyPath)
-	fmt.Fprintf(b, "    CertificateFile %s\n", certPath)
-	if knownHostsPath != "" {
-		fmt.Fprintf(b, "    UserKnownHostsFile %s\n", knownHostsPath)
-		if strictHostKeyChecking {
-			b.WriteString("    StrictHostKeyChecking yes\n")
-		}
-	}
-	b.WriteString("\n")
+	fmt.Fprintf(b, "    HostName %s\n", host)
+	fmt.Fprintf(b, "    Port %d\n", port)
+	fmt.Fprintf(b, "    User %s\n", user)
 	return nil
 }
 
-func (r *Runner) writeJumpBlock(b *strings.Builder, tmpDir, alias string, m *CertCache, jumpIdentity, jumpPassphrase, knownHostsPath string, strictHostKeyChecking bool) error {
-	if err := validateSSHConfigToken("user", m.JumpUsername); err != nil {
-		return err
-	}
-	if err := validateSSHConfigToken("host", m.JumpHost); err != nil {
-		return err
-	}
-	if knownHostsPath != "" {
-		if err := validateSSHConfigToken("known_hosts", knownHostsPath); err != nil {
-			return err
-		}
-	}
-
-	fmt.Fprintf(b, "Host %s\n", alias)
-	fmt.Fprintf(b, "    HostName %s\n", m.JumpHost)
-	fmt.Fprintf(b, "    Port %d\n", m.JumpPort)
-	fmt.Fprintf(b, "    User %s\n", m.JumpUsername)
-
-	switch m.JumpAuthType {
-	case "vault", "":
-		keyPath := filepath.Join(tmpDir, alias+"_key")
-		certPath := filepath.Join(tmpDir, alias+"_cert")
-		if err := os.WriteFile(keyPath, []byte(m.JumpPrivateKey), 0600); err != nil {
-			return fmt.Errorf("write jump private key: %w", err)
-		}
-		if err := os.WriteFile(certPath, []byte(m.JumpCertificate), 0600); err != nil {
-			return fmt.Errorf("write jump certificate: %w", err)
-		}
-		fmt.Fprintf(b, "    IdentityFile %s\n", keyPath)
-		fmt.Fprintf(b, "    CertificateFile %s\n", certPath)
-
-	case "pubkey":
-		identity := strings.TrimSpace(jumpIdentity)
-		if identity == "" {
-			identity = r.cfg.JumpIdentity
-		}
-		if identity != "" {
-			keyData, err := os.ReadFile(identity)
-			if err != nil {
-				return fmt.Errorf("read jump identity file %q: %w", identity, err)
-			}
-			defer clear(keyData)
-			if jumpPassphrase != "" {
-				passBytes := []byte(jumpPassphrase)
-				defer clear(passBytes)
-				decrypted, err := decryptPrivateKey(keyData, passBytes)
-				if err != nil {
-					return fmt.Errorf("decrypt jump identity file: %w", err)
-				}
-				defer clear(decrypted)
-				keyData = decrypted
-			}
-			keyPath := filepath.Join(tmpDir, alias+"_key")
-			if err := os.WriteFile(keyPath, keyData, 0600); err != nil {
-				return fmt.Errorf("write jump identity key: %w", err)
-			}
-			fmt.Fprintf(b, "    IdentityFile %s\n", keyPath)
-		}
-
-	default:
-		return fmt.Errorf("unsupported jump auth type %q", m.JumpAuthType)
-	}
-
-	if knownHostsPath != "" {
-		fmt.Fprintf(b, "    UserKnownHostsFile %s\n", knownHostsPath)
-		if strictHostKeyChecking {
+func (b *sshConfigWriter) endHost() {
+	if b.knownHostsPath != "" {
+		fmt.Fprintf(b, "    UserKnownHostsFile %s\n", b.knownHostsPath)
+		if b.strictHostKeyChecking {
 			b.WriteString("    StrictHostKeyChecking yes\n")
 		}
 	}
 	b.WriteString("\n")
+}
+
+func (b *sshConfigWriter) writeCertificate(alias, privateKey, certificate, errorPrefix string) error {
+	keyPath := filepath.Join(b.tmpDir, alias+"_key")
+	certPath := filepath.Join(b.tmpDir, alias+"_cert")
+	if err := os.WriteFile(keyPath, []byte(privateKey), 0600); err != nil {
+		return fmt.Errorf("write %sprivate key: %w", errorPrefix, err)
+	}
+	if err := os.WriteFile(certPath, []byte(certificate), 0600); err != nil {
+		return fmt.Errorf("write %scertificate: %w", errorPrefix, err)
+	}
+
+	fmt.Fprintf(b, "    IdentityFile %s\n", keyPath)
+	fmt.Fprintf(b, "    CertificateFile %s\n", certPath)
+	return nil
+}
+
+func (b *sshConfigWriter) writeJumpAuth(alias string, args SSHArgs, fallbackIdentity string) error {
+	m := args.Material
+	switch m.JumpAuthType {
+	case "vault", "":
+		return b.writeCertificate(alias, m.JumpPrivateKey, m.JumpCertificate, "jump ")
+	case "pubkey":
+		identity := strings.TrimSpace(args.JumpIdentity)
+		if identity == "" {
+			identity = fallbackIdentity
+		}
+		if identity == "" {
+			return nil // OpenSSH uses the agent or its default keys.
+		}
+		return b.writeJumpIdentity(alias, identity, args.JumpPassphrase)
+	default:
+		return fmt.Errorf("unsupported jump auth type %q", m.JumpAuthType)
+	}
+}
+
+func (b *sshConfigWriter) writeJumpIdentity(alias, identity, passphrase string) error {
+	keyData, err := os.ReadFile(identity)
+	if err != nil {
+		return fmt.Errorf("read jump identity file %q: %w", identity, err)
+	}
+	defer clear(keyData)
+	if passphrase != "" {
+		passBytes := []byte(passphrase)
+		defer clear(passBytes)
+		decrypted, err := decryptPrivateKey(keyData, passBytes)
+		if err != nil {
+			return fmt.Errorf("decrypt jump identity file: %w", err)
+		}
+		defer clear(decrypted)
+		keyData = decrypted
+	}
+	keyPath := filepath.Join(b.tmpDir, alias+"_key")
+	if err := os.WriteFile(keyPath, keyData, 0600); err != nil {
+		return fmt.Errorf("write jump identity key: %w", err)
+	}
+	fmt.Fprintf(b, "    IdentityFile %s\n", keyPath)
 	return nil
 }
 
